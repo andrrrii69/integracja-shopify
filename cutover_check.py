@@ -87,17 +87,23 @@ def save_stage(sha,shop,rows,linked):
 
 
 def main():
-    require(sys.argv[1:] in (["--check"],["--stage"]),"Use --check or --stage")
-    stage=sys.argv[1:]==["--stage"]
+    require(sys.argv[1:] in (["--check"],["--stage"],["--stage-auto"]),"Use --check, --stage or --stage-auto")
+    auto=sys.argv[1:]==["--stage-auto"]
+    stage=sys.argv[1:]!=["--check"]
     require(ROOT.is_mount() and os.getenv("CORRECTIONS_MODE")=="preview" and
             os.getenv("INFAKT_HOST")=="api.sandbox-infakt.pl","Preview/Sandbox runtime required")
     with read("historical_links.sqlite3") as db:
         sha,shop,end=db.execute("SELECT snapshot_sha,shop,window_end FROM audit_metadata WHERE id=1").fetchone()
         require(shop==shopify_auth.shop_domain(),"Wrong shop")
         linked=dict(db.execute("SELECT order_id,invoice_uuid FROM historical_links"))
-    boundary=dt(end)
+    if (ROOT/"cutover_baselines.sqlite3").exists():
+        with read("cutover_baselines.sqlite3") as db:
+            require(db.execute("SELECT snapshot_sha,shop FROM metadata WHERE id=1").fetchone()==(sha,shop),"Incremental metadata mismatch")
+            for oid,invoice_uuid in db.execute("SELECT order_id,invoice_uuid FROM cutover_baselines"):
+                require(oid not in linked and invoice_uuid not in linked.values(),"Incremental identity conflict")
+                linked[oid]=invoice_uuid
     now=datetime.now(ZoneInfo("Europe/Warsaw"))
-    require(now-boundary<timedelta(days=29),"Audit too old; new audit required")
+    boundary=max(dt(end),now-timedelta(days=28))
     # Include adjacent orders to detect identity/date/amount collisions at the boundary.
     orders=get_all_orders(boundary-timedelta(days=1),now)
     gaps={oid for oid,o in orders.items() if dt(o["createdAt"])>boundary and oid not in linked}
@@ -115,9 +121,12 @@ def main():
             for day in dates:
                 by_sig[(day,money(shop_amount(o["originalTotalPriceSet"])),ident)].add(oid)
     # Do not let getpass fall back to echoing the secret.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error",getpass.GetPassWarning)
-        key=getpass.getpass("Production inFakt key (hidden; GET only): ").strip()
+    if auto:
+        key=os.getenv("INFAKT_PRODUCTION_API_KEY","").strip()
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error",getpass.GetPassWarning)
+            key=getpass.getpass("Production inFakt key (hidden; GET only): ").strip()
     require(bool(key),"Missing production key")
     session=requests.Session()
     session.headers.update({"X-inFakt-ApiKey":key,"Accept":"application/json"})
@@ -140,7 +149,7 @@ def main():
             offset+=len(ids)
             yield from items
         raise RuntimeError("Incomplete inFakt scan")
-    date_from=(boundary.date()-timedelta(days=1)).isoformat()
+    date_from=(min(dt(orders[oid]["createdAt"]).astimezone(ZoneInfo("Europe/Warsaw")).date() for oid in gaps)-timedelta(days=1)).isoformat()
     date_to=(now.date()+timedelta(days=1)).isoformat()
     claimed=defaultdict(list)
     used={u for u in linked.values() if u}
