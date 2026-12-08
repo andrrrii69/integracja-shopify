@@ -1,0 +1,334 @@
+"""Unified worker. Production transport is locked behind explicit cutover configuration.
+Preview never writes remotely. All non-idempotent operations reserve durable state first.
+"""
+import os
+import json
+import sqlite3
+import time
+import sys
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+from collections import Counter
+import requests
+import shopify_auth
+from corrections import ReviewRequired, money, shop_amount
+from historical_baselines import NeedsReview, signature, replay_one
+from historical_balances_check import amounts
+from invoice_ledger import LedgerConflict, verified_uuid
+from unified_documents import Journal, read_order, original_plan, correction_plan, verify_original, total, dt, ZONE
+from fiscal_guard import ReadAPI, correction_index, verify_effective, FiscalReview
+from staged_registry import load
+
+ROOT=Path("/var/data")
+QUEUE=ROOT/"corrections.sqlite3"
+BASE="https://api.infakt.pl/api/v3"
+class Hold(RuntimeError):
+    pass
+def require(ok,reason):
+    if not ok:
+        raise Hold(reason)
+
+def live_config():
+    require(os.getenv("UNIFIED_MODE")=="live","live_not_enabled")
+    require(os.getenv("CORRECTIONS_MODE")=="preview","receiver_mode")
+    require(os.getenv("INFAKT_HOST")=="api.infakt.pl","production_host_required")
+    require(ROOT.is_mount() and os.getenv("CORRECTIONS_DB_PATH")==str(QUEUE),"persistent_disk_required")
+    require(os.getenv("UNIFIED_LEGACY_DISABLED")=="confirmed","legacy_cutover_not_confirmed")
+    require(os.getenv("UNIFIED_KSEF_POLICY") in ("business","all"),"ksef_policy_required")
+    require(os.getenv("UNIFIED_API_VALIDATED")=="yes","api_contract_not_validated")
+    cut=dt(os.environ["UNIFIED_CUTOVER_AT"])
+    require(cut.tzinfo is not None and cut<=datetime.now(timezone.utc),"cutover_timestamp")
+    require(bool(os.getenv("INFAKT_API_KEY")),"production_key_required")
+    return cut
+
+class API(ReadAPI):
+    def __init__(self):
+        live_config()
+        super().__init__(os.environ["INFAKT_API_KEY"])
+    def post(self,path,body):
+        live_config()
+        # Explicit allowlist. No retries on any write, even on timeouts.
+        require(path in ("/invoices.json","/corrective_invoices.json") or
+            any(path.startswith(prefix) and path.endswith(suffix) for prefix,suffix in (
+              ("/async/invoices/","/paid.json"),("/invoices/","/deliver_via_email.json"),
+              ("/corrective_invoices/","/deliver_via_email.json"),("/ksef2/documents/","/send.json"))),"write_path")
+        response=self.session.post(BASE+path,json=body,timeout=25,allow_redirects=False)
+        require(response.status_code in (200,201,202,204),"POST_HTTP_"+str(response.status_code))
+        return response.json() if response.content.strip() else {}
+
+class Effects:
+    """Independent operation journal: accepted is NOT confirmed delivery.
+    A reserved operation is never resubmitted. Poll only read-only status.
+    """
+    def __init__(self,journal):
+        self.journal=journal
+        with journal.tx() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS document_effects(
+                document_uuid TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,
+                PRIMARY KEY(document_uuid,kind))""")
+    def status(self,uid,kind):
+        with self.journal.tx() as db:
+            r=db.execute("SELECT status FROM document_effects WHERE document_uuid=? AND kind=?",(uid,kind)).fetchone()
+            return r[0] if r else None
+    def mark(self,uid,kind,status):
+        with self.journal.tx() as db:
+            db.execute("INSERT INTO document_effects VALUES(?,?,?) ON CONFLICT(document_uuid,kind) DO UPDATE SET status=excluded.status",(uid,kind,status))
+    def once(self,uid,kind,call):
+        with self.journal.tx() as db:
+            r=db.execute("SELECT status FROM document_effects WHERE document_uuid=? AND kind=?",(uid,kind)).fetchone()
+            if r:
+                return r[0]
+            db.execute("INSERT INTO document_effects VALUES(?,?,'reserved')",(uid,kind))
+        call()
+        self.mark(uid,kind,"accepted")
+        return "accepted"
+
+PAY_QUERY="""query InvoicePayment($id:ID!) {
+ order(id:$id) { id updatedAt transactions(first:100) {
+   kind status processedAt amountSet { shopMoney { amount currencyCode } }
+ } }
+}"""
+def payment_date(oid,order):
+    p=shopify_auth.graphql(PAY_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
+    require(p and p["updatedAt"]==order["updatedAt"],"payment_changed")
+    tx=p["transactions"]
+    require(len(tx)<100,"transaction_limit")
+    captures=[x for x in tx if x["status"]=="SUCCESS" and x["kind"] in ("SALE","CAPTURE")]
+    require(bool(captures) and all(x.get("processedAt") for x in captures),"payment_date_missing")
+    require(not any(x["kind"]=="REFUND" and x["status"]=="SUCCESS" for x in tx),"refund_payment_review")
+    require(sum(money(shop_amount(x["amountSet"])) for x in captures)==money(shop_amount(order["netPaymentSet"])),"payment_transaction_total")
+    return max(dt(x["processedAt"]) for x in captures).astimezone(ZONE).date().isoformat()
+
+def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
+    """Only newly created documents are emailed; never bulk-send history."""
+    resource="invoices" if kind=="original" else "corrective_invoices"
+    path="/"+resource+"/"+uid+".json"
+    require(doc.get("uuid")==uid,"delivery_document_identity")
+    buyer_tax=str(doc.get("client_tax_code") or "").strip()
+    require(bool(buyer_tax)==bool(client.get("billingAddress",{}).get("company") or buyer_tax) or bool(buyer_tax),"delivery_buyer_type")
+    if owned:
+        ksef_required=policy=="all" or bool(buyer_tax)
+        if ksef_required:
+            status=api.get("/ksef2/documents/"+uid+"/status.json")
+            if status.get("status")=="success" and status.get("ksef_number"):
+                effects.mark(uid,"ksef","confirmed")
+            elif status.get("status")=="sent":
+                return "waiting_ksef"
+            elif status.get("status")=="error":
+                raise Hold("ksef_error")
+            else:
+                effects.once(uid,"ksef",lambda:api.post("/ksef2/documents/"+uid+"/send.json",{}))
+                return "waiting_ksef"
+        recipient=(client.get("email") or "").strip()
+        require(bool(recipient and "@" in recipient),"missing_recipient")
+        # Never change an existing client or guess the destination.
+        stored=doc.get("client_email")
+        require(isinstance(stored,str) and stored.casefold()==recipient.casefold(),"recipient_not_verified")
+        if effects.status(uid,"email")=="reserved":
+            raise Hold("email_uncertain")
+        effects.once(uid,"email",lambda:api.post("/"+resource+"/"+uid+"/deliver_via_email.json",
+            {"print_type":"original","locale":"pl","recipient":recipient,"send_copy":False}))
+    # No automatic allocation of payments across a chain of corrected documents.
+    if kind=="original" and order["displayFinancialStatus"]=="PAID":
+        require(money(shop_amount(order["netPaymentSet"]))==doc["gross_price"],"paid_amount_differs")
+        day=payment_date(oid,order)
+        require(day>=(doc.get("invoice_date") or doc.get("issue_date") or "9999"),"payment_before_issue_review")
+        if doc.get("paid_date")==day:
+            effects.mark(uid,"paid","confirmed")
+        elif doc.get("paid_date"):
+            raise Hold("different_existing_paid_date")
+        else:
+            effects.once(uid,"paid",lambda:api.post("/async/invoices/"+uid+"/paid.json",{"paid_date":day}))
+            latest=api.get(path)
+            if latest.get("paid_date")!=day:
+                return "waiting_paid"
+            effects.mark(uid,"paid","confirmed")
+    return "complete"
+
+def fresh_order(oid,order):
+    current,_=read_order(oid)
+    require(current==order,"order_changed_before_write")
+
+def post_original(api,journal,oid,order,client):
+    body,target=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
+    # Before issuing, require a valid email and use known original identity.
+    require(bool(client.get("email")),"missing_email")
+    fresh_order(oid,order)
+    op=journal.reserve(oid,-1,"original",target)
+    marker="PSIELAPKI Shopify "+oid+" operation "+op
+    body["invoice"]["notes"]=marker
+    result=api.post("/invoices.json",body)
+    uid=verified_uuid(result["uuid"])
+    actual=api.get("/invoices/"+uid+".json")
+    require(actual.get("uuid")==uid,"original_uuid")
+    for field in ("client_tax_code","client_street","client_city","client_post_code"):
+        expected=body["invoice"].get(field)
+        require(str(actual.get(field) or "").strip()==str(expected or "").strip(),"original_client_"+field)
+    require(str(actual.get("client_email") or "").casefold()==str(client["email"]).casefold(),"original_email")
+    verified=verify_original(actual,target,marker)
+    journal.confirm(op,uid,verified)
+    return 0,verified,actual
+
+def post_correction(api,journal,oid,revision,record,original,order):
+    body,target=correction_plan(record,original,order)
+    if body is None:
+        return None
+    fresh_order(oid,order)
+    op=journal.reserve(oid,revision,"correction",target)
+    marker="PSIELAPKI Shopify "+oid+" operation "+op
+    body["corrective_invoice"]["notes"]=marker
+    result=api.post("/corrective_invoices.json",body)
+    uid=verified_uuid(result["uuid"])
+    doc=api.get("/corrective_invoices/"+uid+".json")
+    require(doc.get("uuid")==uid and doc.get("notes")==marker and
+            doc.get("corrected_invoice_number")==original["number"] and
+            doc.get("client_id")==original["client_id"] and doc.get("currency")=="PLN","correction_identity")
+    require(Counter(map(signature,replay_one(record["invoice_rows"],doc)))==
+            Counter(map(signature,target["invoice_rows"])),"correction_readback")
+    require(amounts(doc)==tuple(a-b for a,b in zip(total(target["invoice_rows"]),total(record["invoice_rows"]))),"correction_amount")
+    target=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
+    verify_effective(api,correction_index(api),target)
+    journal.confirm(op,uid,target)
+    return uid,doc
+
+def process_order(api,journal,effects,oid,order,client,records,links,cut,policy):
+    state=journal.state(oid)
+    with journal.tx() as db:
+        require(not db.execute("SELECT 1 FROM operations WHERE order_id=? AND status='reserved'",(oid,)).fetchone(),"uncertain_document_operation")
+    if state is None and oid in records:
+        verify_effective(api,correction_index(api),records[oid])
+        journal.seed(oid,records[oid])
+        state=journal.state(oid)
+    if state is None:
+        require(oid not in links and dt(client["createdAt"])>=cut,"historical_order_without_verified_mapping")
+        # A manual/external invoice may have been issued even after cutover.
+        # Check both marker and date/total collisions before any new issue.
+        day=dt(client["createdAt"]).astimezone(ZONE).date().isoformat()
+        gross=money(shop_amount(order["currentTotalPriceSet"]))
+        for row in api.scan("/invoices.json",{"q[invoice_date_gteq]":day}):
+            require(str(row.get("invoice_date",""))>=day,"invoice_filter_not_honored")
+            require(row.get("gross_price")!=gross and str(row.get("external_id") or "")!=oid and
+                not str(row.get("notes") or "").startswith("PSIELAPKI Shopify "+oid+" "),"possible_existing_invoice")
+        revision,record,original=post_original(api,journal,oid,order,client)
+    else:
+        revision,record=state
+        original=verify_effective(api,correction_index(api),record)
+    # Resume delivery of only our own documents before another write.
+    with journal.tx() as db:
+        owned=db.execute("SELECT kind,remote_uuid FROM operations WHERE order_id=? AND status='verified' ORDER BY revision",(oid,)).fetchall()
+    for kind,uid in owned:
+        doc=original if kind=="original" else api.get("/corrective_invoices/"+uid+".json")
+        if kind=="original" and record["indexed_correction_uuids"]:
+            # Original payment belongs to a corrected chain; do not mark it fully paid.
+            if effects.status(uid,"email") not in ("accepted","confirmed"):
+                raise Hold("original_delivery_before_correction_review")
+            continue
+        result=deliver(api,effects,uid,kind,doc,client,order,policy,True,oid)
+        if result!="complete":
+            return result
+    corr=post_correction(api,journal,oid,revision,record,original,order)
+    if corr:
+        uid,doc=corr
+        return deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid)
+    if not owned and not record["indexed_correction_uuids"]:
+        return deliver(api,effects,record["invoice_uuid"],"original",original,client,order,policy,False,oid)
+    return "complete"
+
+def batch():
+    cut=live_config()
+    journal=Journal(str(ROOT/"unified_journal.sqlite3"))
+    effects=Effects(journal)
+    records,links=load()
+    api=API()
+    with sqlite3.connect(QUEUE,timeout=10) as db:
+        # Keep terminal reviews visible, and revisit waiting events without starving later orders.
+        db.execute("""CREATE TABLE IF NOT EXISTS unified_event_results(
+         topic TEXT NOT NULL,event_id TEXT NOT NULL,order_id TEXT NOT NULL,status TEXT NOT NULL,
+         reason TEXT NOT NULL,checked_at REAL NOT NULL,PRIMARY KEY(topic,event_id))""")
+        db.commit()
+        events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
+          LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
+          WHERE r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
+          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 20""",(time.time()-60,)).fetchall()
+        groups={}
+        for topic,eid,oid in events:
+            groups.setdefault(oid,[]).append((topic,eid))
+        for oid,keys in groups.items():
+            status,reason="review","unknown"
+            try:
+                order,client=read_order(oid)
+                reason=process_order(api,journal,effects,oid,order,client,records,links,cut,os.environ["UNIFIED_KSEF_POLICY"])
+                status="complete" if reason=="complete" else "waiting"
+            except (Hold,NeedsReview,ReviewRequired,FiscalReview,LedgerConflict) as exc:
+                reason=type(exc).__name__+":"+str(exc)
+            except (requests.RequestException,RuntimeError,sqlite3.Error,KeyError,ValueError,TypeError) as exc:
+                status,reason="waiting",type(exc).__name__
+            with db:
+                db.executemany("INSERT OR REPLACE INTO unified_event_results VALUES(?,?,?,?,?,?)",
+                    [(t,e,oid,status,reason[:180],time.time()) for t,e in keys])
+            print("UNIFIED",oid,status,reason[:180],flush=True)
+        print("UNIFIED BATCH",len(events),flush=True)
+
+def self_test():
+    import unittest
+    import tempfile
+    from unittest.mock import Mock,patch
+    from uuid import uuid4
+    class Test(unittest.TestCase):
+        def setUp(self):
+            self.tmp=tempfile.TemporaryDirectory()
+            self.addCleanup(self.tmp.cleanup)
+            self.j=Journal(str(Path(self.tmp.name)/"j.sqlite"))
+            self.e=Effects(self.j)
+            self.uid=str(uuid4())
+        def test_effect_once(self):
+            fn=Mock()
+            self.assertEqual(self.e.once(self.uid,"email",fn),"accepted")
+            self.assertEqual(Effects(self.j).once(self.uid,"email",fn),"accepted")
+            fn.assert_called_once()
+        def test_timeout_never_retried(self):
+            fn=Mock(side_effect=requests.Timeout())
+            with self.assertRaises(requests.Timeout):
+                self.e.once(self.uid,"paid",fn)
+            self.assertEqual(Effects(self.j).once(self.uid,"paid",fn),"reserved")
+            fn.assert_called_once()
+        def test_live_disabled(self):
+            with patch.dict(os.environ,{"UNIFIED_MODE":"preview"}):
+                with self.assertRaises(Hold):
+                    live_config()
+        def test_wrong_recipient_no_post(self):
+            api=Mock()
+            with self.assertRaises(Hold):
+                deliver(api,self.e,self.uid,"original",{"uuid":self.uid,"client_email":"other@example.invalid"},
+                    {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"business",True,"123")
+            api.post.assert_not_called()
+        def test_email_once_paid_pending(self):
+            api=Mock()
+            doc={"uuid":self.uid,"client_email":"test@example.invalid"}
+            c={"email":"test@example.invalid","billingAddress":{}}
+            for _ in range(2):
+                self.assertEqual(deliver(api,self.e,self.uid,"original",doc,c,{"displayFinancialStatus":"PENDING"},"business",True,"123"),"complete")
+            api.post.assert_called_once()
+        def test_ksef_wait_blocks_email(self):
+            api=Mock()
+            api.get.return_value={"status":"sent"}
+            self.assertEqual(deliver(api,self.e,self.uid,"original",{"uuid":self.uid,"client_tax_code":"1234563218"},
+                {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"business",True,"123"),"waiting_ksef")
+            api.post.assert_not_called()
+    with patch("requests.sessions.Session.request",side_effect=AssertionError("network forbidden")):
+        result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Test))
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print("UNIFIED EFFECT TESTS OK; NO REMOTE WRITES")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    g=p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--self-test",action="store_true")
+    g.add_argument("--once",action="store_true")
+    a=p.parse_args()
+    if a.self_test:
+        self_test()
+    else:
+        batch()
