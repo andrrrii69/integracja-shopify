@@ -35,7 +35,7 @@ def live_config():
     require(os.getenv("INFAKT_HOST")=="api.infakt.pl","production_host_required")
     require(ROOT.is_mount() and os.getenv("CORRECTIONS_DB_PATH")==str(QUEUE),"persistent_disk_required")
     require(os.getenv("UNIFIED_LEGACY_DISABLED")=="confirmed","legacy_cutover_not_confirmed")
-    require(os.getenv("UNIFIED_KSEF_POLICY") in ("business","all"),"ksef_policy_required")
+    require(os.getenv("UNIFIED_KSEF_POLICY")=="manual","ksef_policy_required")
     require(os.getenv("UNIFIED_API_VALIDATED")=="yes","api_contract_not_validated")
     cut=dt(os.environ["UNIFIED_CUTOVER_AT"])
     require(cut.tzinfo is not None and cut<=datetime.now(timezone.utc),"cutover_timestamp")
@@ -52,7 +52,7 @@ class API(ReadAPI):
         require(path in ("/invoices.json","/corrective_invoices.json") or
             any(path.startswith(prefix) and path.endswith(suffix) for prefix,suffix in (
               ("/async/invoices/","/paid.json"),("/invoices/","/deliver_via_email.json"),
-              ("/corrective_invoices/","/deliver_via_email.json"),("/ksef2/documents/","/send.json"))),"write_path")
+              ("/corrective_invoices/","/deliver_via_email.json"))),"write_path")
         response=self.session.post(BASE+path,json=body,timeout=25,allow_redirects=False)
         require(response.status_code in (200,201,202,204),"POST_HTTP_"+str(response.status_code))
         return response.json() if response.content.strip() else {}
@@ -108,18 +108,11 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
     buyer_tax=str(doc.get("client_tax_code") or "").strip()
     require(bool(buyer_tax)==bool(client.get("billingAddress",{}).get("company") or buyer_tax) or bool(buyer_tax),"delivery_buyer_type")
     if owned:
-        ksef_required=policy=="all" or bool(buyer_tax)
-        if ksef_required:
-            status=api.get("/ksef2/documents/"+uid+"/status.json")
-            if status.get("status")=="success" and status.get("ksef_number"):
-                effects.mark(uid,"ksef","confirmed")
-            elif status.get("status")=="sent":
-                return "waiting_ksef"
-            elif status.get("status")=="error":
-                raise Hold("ksef_error")
-            else:
-                effects.once(uid,"ksef",lambda:api.post("/ksef2/documents/"+uid+"/send.json",{}))
-                return "waiting_ksef"
+        require(policy=="manual","ksef_policy_required")
+        # No KSeF writes from this integration. Business documents are handled
+        # manually until their required issuance status is confirmed.
+        if buyer_tax:
+            raise Hold("business_document_manual_ksef_review")
         recipient=(client.get("email") or "").strip()
         require(bool(recipient and "@" in recipient),"missing_recipient")
         # Never change an existing client or guess the destination.
@@ -301,21 +294,22 @@ def self_test():
             api=Mock()
             with self.assertRaises(Hold):
                 deliver(api,self.e,self.uid,"original",{"uuid":self.uid,"client_email":"other@example.invalid"},
-                    {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"business",True,"123")
+                    {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"manual",True,"123")
             api.post.assert_not_called()
         def test_email_once_paid_pending(self):
             api=Mock()
             doc={"uuid":self.uid,"client_email":"test@example.invalid"}
             c={"email":"test@example.invalid","billingAddress":{}}
             for _ in range(2):
-                self.assertEqual(deliver(api,self.e,self.uid,"original",doc,c,{"displayFinancialStatus":"PENDING"},"business",True,"123"),"complete")
+                self.assertEqual(deliver(api,self.e,self.uid,"original",doc,c,{"displayFinancialStatus":"PENDING"},"manual",True,"123"),"complete")
             api.post.assert_called_once()
-        def test_ksef_wait_blocks_email(self):
+        def test_business_manual_ksef_no_remote_calls(self):
             api=Mock()
-            api.get.return_value={"status":"sent"}
-            self.assertEqual(deliver(api,self.e,self.uid,"original",{"uuid":self.uid,"client_tax_code":"1234563218"},
-                {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"business",True,"123"),"waiting_ksef")
+            with self.assertRaisesRegex(Hold,"business_document_manual_ksef_review"):
+                deliver(api,self.e,self.uid,"original",{"uuid":self.uid,"client_tax_code":"1234563218"},
+                    {"email":"test@example.invalid","billingAddress":{}},{"displayFinancialStatus":"PENDING"},"manual",True,"123")
             api.post.assert_not_called()
+            api.get.assert_not_called()
     with patch("requests.sessions.Session.request",side_effect=AssertionError("network forbidden")):
         result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Test))
     if not result.wasSuccessful():
