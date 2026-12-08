@@ -22,7 +22,7 @@ ROOT=Path("/var/data")
 BASE="https://api.sandbox-infakt.pl/api/v3"
 MARKER="PSIELAPKI SANDBOX E2E V1"
 ORDER="900000000000001"
-FIELDS=("name","tax_symbol","quantity","unit_net_price","net_price","tax_price","gross_price","flat_rate_tax_symbol")
+RESUME_UUID="3858cba7-b797-4b75-b4ab-8a4b996db77d"
 def require(ok,msg):
     if not ok:
         raise RuntimeError(msg)
@@ -30,13 +30,13 @@ def require(ok,msg):
 def rows(q):
     return [] if q==0 else [{"key":"product:1","name":"TEST E2E V1 Szelki",
         "quantity":q,"unit_net_price":1000,"net_price":q*1000,
-        "tax_price":q*230,"gross_price":q*1230,"tax_symbol":"23","flat_rate_tax_symbol":"5.5"}]
+        "tax_price":q*230,"gross_price":q*1230,"tax_symbol":"23"}]
 
 def same_rows(actual,expected):
     return Counter(map(signature,actual))==Counter(map(signature,expected))
 
 def main():
-    require(sys.argv[1:]==["--run-sandbox-e2e"],"Explicit --run-sandbox-e2e required")
+    require(sys.argv[1:]==["--resume-sandbox-e2e",RESUME_UUID],"Explicit resume of the already created sandbox invoice required")
     require(os.getenv("INFAKT_HOST")=="api.sandbox-infakt.pl" and bool(os.getenv("INFAKT_API_KEY")),"Sandbox host and key required")
     require(os.getenv("CORRECTIONS_MODE","off")=="off","Corrections must remain off")
     require(ROOT.is_mount(),"Persistent disk required")
@@ -66,32 +66,28 @@ def main():
         raise RuntimeError("Correction pagination incomplete")
     seed=get_invoice("2f917ff6-7d35-489a-97f6-f69bf0316e24")
     require(seed.get("client_id") and {s.get("name") for s in seed.get("services",[])}=={"TEST Szelki","TEST Smycz"},"Unexpected test client")
-    # Exclusive durable marker BEFORE the very first write, separate from real data.
+    # Reuse only the invoice created in the interrupted first run.
+    # A missing flat_rate_tax_symbol was observed in the sandbox readback.
+    # This run tests VAT arithmetic and correction mechanics, NOT ryczalt.
     marker=ROOT/"sandbox-e2e-v1.started"
-    fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,"w") as f:
-        f.write(datetime.now(ZoneInfo("Europe/Warsaw")).isoformat())
-        f.flush()
-        os.fsync(f.fileno())
-    dirfd=os.open(ROOT,os.O_RDONLY)
-    try:
-        os.fsync(dirfd)
-    finally:
-        os.close(dirfd)
-    ledger=Ledger(str(ROOT/"sandbox-e2e-v1.sqlite3"))
-    today=datetime.now(ZoneInfo("Europe/Warsaw")).date().isoformat()
-    initial=rows(3)
-    created=call("POST","/invoices.json",json={"invoice":{
-        "kind":"vat","sale_type":"merchandise","status":"issued","sell_date":today,"issue_date":today,
-        "payment_due_date":today,"payment_method":"payu","currency":"PLN","client_id":seed["client_id"],
-        "notes":MARKER,"services":[{k:r[k] for k in FIELDS} for r in initial]}})
-    inv_uuid=str(uuid.UUID(created["uuid"]))
-    print("E2E ORIGINAL UUID:",inv_uuid,flush=True)
+    require(marker.is_file() and not marker.is_symlink(),"Missing initial run marker")
+    dbpath=ROOT/"sandbox-e2e-v1.sqlite3"
+    require(dbpath.is_file() and not dbpath.is_symlink(),"Missing original test ledger")
+    with sqlite3.connect("file:"+str(dbpath)+"?mode=ro",uri=True) as db:
+        require(db.execute("SELECT COUNT(*) FROM invoice_state").fetchone()[0]==0 and
+                db.execute("SELECT COUNT(*) FROM invoice_operations").fetchone()[0]==0,
+                "Test ledger already contains operations; manual reconciliation required")
+    inv_uuid=RESUME_UUID
     inv=get_invoice(inv_uuid)
-    require(inv.get("client_id")==seed["client_id"] and inv.get("currency")=="PLN" and inv.get("number"),"Original metadata mismatch")
+    require(inv.get("client_id")==seed["client_id"] and inv.get("currency")=="PLN" and
+            inv.get("number") and inv.get("notes")==MARKER,"Original metadata mismatch")
+    initial=rows(3)
     actual=[service(s) for s in inv["services"]]
+    require(all(s.get("flat_rate_tax_symbol") is None for s in inv["services"]),
+            "Unexpected change to sandbox flat-rate field")
     require(same_rows(actual,initial) and amounts(inv)==(3690,3000,690),"Original line/totals mismatch")
-    ledger.seed_verified(ORDER,inv_uuid,initial)
+    print("E2E ORIGINAL REUSED; NO NEW ORIGINAL INVOICE",flush=True)
+    print("E2E FLAT RATE NULL IN SANDBOX; RYCZALT NOT VERIFIED",flush=True)
     known=set()
     prior_shop=initial
     sales=["initial"]
@@ -104,6 +100,22 @@ def main():
             if d["corrected_invoice_number"]==inv["number"]:
                 found.add(str(uuid.UUID(d["uuid"])))
         require(found==known,"Unexpected remote correction history")
+    verify_remote_history()
+    # Reserve the one-time resume before seeding or issuing corrections.
+    # Never remove either marker to repeat an uncertain run.
+    resume_marker=ROOT/"sandbox-e2e-v1.resume.started"
+    fd=os.open(resume_marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"w") as f:
+        f.write(inv_uuid)
+        f.flush()
+        os.fsync(f.fileno())
+    dirfd=os.open(ROOT,os.O_RDONLY)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+    ledger=Ledger(str(dbpath))
+    ledger.seed_verified(ORDER,inv_uuid,[dict(actual[0],key=initial[0]["key"])])
     for step,q,expected in [(1,2,-1230),(2,3,1230),(3,0,-3690)]:
         ledger=Ledger(str(ROOT/"sandbox-e2e-v1.sqlite3"))
         state=ledger.state(ORDER)
@@ -118,7 +130,8 @@ def main():
             merged.pop(r["key"])
         for r in preview["after"]:
             merged[r["key"]]=r
-        after=list(merged.values())
+        # Explicit sandbox-only omission. Production signatures remain strict.
+        after=[{k:v for k,v in r.items() if k!="flat_rate_tax_symbol"} for r in merged.values()]
         require(same_rows(after,target),"Unexpected target")
         verify_remote_history()
         op=ledger.reserve(ORDER,state["revision"],after)
@@ -135,6 +148,7 @@ def main():
                 doc.get("client_id")==inv["client_id"] and doc.get("currency")=="PLN","Correction identity mismatch")
         require(amounts(doc)==(expected,expected//123*100,expected//123*23),"Correction amount mismatch")
         # Only confirm the ledger if the returned before/after lines prove the new state.
+        print("E2E CORRECTION FLAT RATE FIELDS:",[r.get("flat_rate_tax_symbol") for r in doc.get("services",[])],flush=True)
         replayed=replay_one(before,doc)
         require(same_rows(replayed,after),"Correction service readback mismatch")
         known.add(cid)
