@@ -1,6 +1,9 @@
 """Single approved correction pilot for one actual refund, with no bulk writes."""
 import argparse
 import fcntl
+import getpass
+import warnings
+import traceback
 import os
 import sys
 from unified_worker import (
@@ -41,13 +44,24 @@ def main():
     require(os.getenv("UNIFIED_MODE")=="preview","Preview required")
     # Operator confirmed legacy service is suspended. Scope the confirmation
     # to this one explicitly approved pilot process, not the background worker.
-    os.environ.update(UNIFIED_LEGACY_DISABLED="confirmed",
+    key=os.getenv("INFAKT_PRODUCTION_API_KEY","").strip()
+    if not key:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error",getpass.GetPassWarning)
+            key=getpass.getpass("Production inFakt API key (hidden): ").strip()
+    require(bool(key),"Missing production API key")
+    # The operator supplied this UTC timestamp at the legacy cutover.
+    # Set only within this single-order process if not configured in Render.
+    os.environ.update(UNIFIED_CUTOVER_AT=os.getenv("UNIFIED_CUTOVER_AT") or "2026-12-08T22:24:28Z",
+                      UNIFIED_KSEF_POLICY="business",UNIFIED_LEGACY_DISABLED="confirmed",
                       UNIFIED_MODE="live",UNIFIED_PILOT_ORDER_ID=OID,
                       UNIFIED_FULL_RELEASE="no",UNIFIED_PILOT_APPROVED="yes",
                       INFAKT_HOST="api.infakt.pl",
-                      INFAKT_API_KEY=os.environ["INFAKT_PRODUCTION_API_KEY"])
+                      INFAKT_API_KEY=key)
+    print("PILOT CONFIG READY; ONE ORDER ONLY",flush=True)
     api=API()
     records,_=load()
+    require(OID in records,"Missing staged record for pilot order")
     record=records[OID]
     journal=Journal("/var/data/unified_journal.sqlite3")
     effects=Effects(journal)
@@ -87,6 +101,11 @@ if __name__=="__main__":
     try:
         main()
     except Exception as exc:
-        print("PILOT STOP:",type(exc).__name__,flush=True)
+        # Report code location, not arbitrary exception contents or API payloads.
+        frames=traceback.extract_tb(exc.__traceback__)
+        location=" > ".join(f"{os.path.basename(x.filename)}:{x.lineno}" for x in frames[-3:])
+        print("PILOT STOP:",type(exc).__name__,location,flush=True)
+        if isinstance(exc,KeyError) and len(exc.args)==1 and exc.args[0] in ("UNIFIED_CUTOVER_AT","INFAKT_PRODUCTION_API_KEY","SHOPIFY_CLIENT_ID","SHOPIFY_CLIENT_SECRET","SHOPIFY_SHOP_DOMAIN","invoice_rows","services","corrective_invoice","netPaymentSet","uuid"):
+            print("MISSING FIELD:",exc.args[0],flush=True)
         print("DO NOT REPEAT IF A DOCUMENT WRITE WAS ATTEMPTED; INSPECT JOURNAL AND INFAKT")
         sys.exit(1)
