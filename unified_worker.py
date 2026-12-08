@@ -41,6 +41,18 @@ def release_scope():
     require(full or (pilot.isascii() and pilot.isdecimal() and len(pilot)<=25 and int(pilot)>0),"explicit_pilot_or_full_release_required")
     return None if full else pilot
 
+def consumer_release():
+    return os.getenv("UNIFIED_RELEASE_PROFILE")=="paid-consumer" and os.getenv("UNIFIED_FULL_RELEASE")=="confirmed"
+
+def consumer_guard(client,doc=None):
+    if not consumer_release():
+        return
+    attrs=client.get("customAttributes") or []
+    nipkeys={"nip","tax_id","taxid","vat_id","vatid","vat_number"}
+    require(not (client.get("billingAddress") or {}).get("company") and
+            not any(str(a.get("key") or "").strip().casefold() in nipkeys and str(a.get("value") or "").strip() for a in attrs) and
+            not (doc or {}).get("client_tax_code"),"business_document_manual_review")
+
 def live_config():
     require(os.getenv("UNIFIED_MODE")=="live","live_not_enabled")
     require(os.getenv("CORRECTIONS_MODE")=="preview","receiver_mode")
@@ -50,7 +62,7 @@ def live_config():
     require(os.getenv("UNIFIED_KSEF_POLICY")=="business","ksef_policy_required")
     pilot=release_scope()
     if pilot is None:
-        require(os.getenv("UNIFIED_API_VALIDATED")=="yes","api_contract_not_validated")
+        require(os.getenv("UNIFIED_API_VALIDATED")=="yes" or consumer_release(),"api_contract_not_validated")
     else:
         require(os.getenv("UNIFIED_PILOT_APPROVED")=="yes","pilot_not_approved")
     cut=dt(os.environ["UNIFIED_CUTOVER_AT"])
@@ -300,6 +312,11 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
     body,target=correction_plan(record,original,order)
     if body is None:
         return None
+    consumer_guard(client,original)
+    if consumer_release():
+        require(order["displayFinancialStatus"] in ("PAID","PARTIALLY_REFUNDED","REFUNDED") and
+                money(shop_amount(order["netPaymentSet"]))==money(shop_amount(order["currentTotalPriceSet"])),
+                "correction_payment_balance_manual_review")
     require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
     target["recipient_digest"]=recipient_digest(client)
     fresh_order(oid,order,client)
@@ -339,6 +356,7 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     original=verify_effective(api,old_index,record)
     doc=api.get(path)
     verify_correction_readback(doc,uid,marker,record,target,original)
+    consumer_guard(client,doc)
     require(history[uid]==(number(doc["number"]),n),"correction_index_identity")
     email=effects.status(uid,"email")
     require(email!="reserved","email_uncertain")
@@ -347,7 +365,7 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         # Never silently resend a document finalized by another operator.
         # A KSeF submission can itself change a business document's status.
         ksef=effects.status(uid,"ksef")
-        require(doc["status"] in ("draft","issued") or
+        require(doc["status"]=="draft" or
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
         _,current=correction_plan(record,original,order)
@@ -374,6 +392,7 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     return "waiting_reconcile"
 
 def process_order(api,journal,effects,oid,order,client,records,links,cut,policy):
+    consumer_guard(client)
     state=journal.state(oid)
     pending=pending_correction(journal,oid)
     if pending:
@@ -384,11 +403,13 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         state=journal.state(oid)
     if state is None:
         require(oid not in links and dt(client["createdAt"])>=cut,"historical_order_without_verified_mapping")
-        if release_scope() is not None:
-            require(order["displayFinancialStatus"]=="PAID","pilot_requires_paid_order")
+        if release_scope() is not None or consumer_release():
+            if consumer_release() and order["displayFinancialStatus"] in ("PENDING","AUTHORIZED","PARTIALLY_PAID"):
+                return "waiting_payment_manual_review"
+            require(order["displayFinancialStatus"]=="PAID","paid_order_required")
             body,_=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
-            require(not body["invoice"].get("client_tax_code"),"pilot_consumer_only")
-            require(payment_date(oid,order)==datetime.now(ZONE).date().isoformat(),"pilot_requires_today_payment")
+            require(not body["invoice"].get("client_tax_code"),"consumer_only")
+            require(payment_date(oid,order)==datetime.now(ZONE).date().isoformat(),"payment_date_manual_review")
         # A manual/external invoice may have been issued even after cutover.
         # Check both marker and date/total collisions before any new issue.
         day=dt(client["createdAt"]).astimezone(ZONE).date().isoformat()
@@ -414,6 +435,7 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
             require(original.get("uuid")==record["invoice_uuid"] and original.get("number")==record["invoice_number"],"draft_identity_changed")
         else:
             original=verify_effective(api,correction_index(api),record)
+    consumer_guard(client,original)
     # Resume delivery of only our own documents before another write.
     with journal.tx() as db:
         owned=db.execute("SELECT kind,remote_uuid,target FROM operations WHERE order_id=? AND status='verified' ORDER BY revision",(oid,)).fetchall()
@@ -429,12 +451,22 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         result=deliver(api,effects,uid,kind,doc,client,order,policy,True,oid,bound_digest)
         if result!="complete":
             return result
+        if kind=="original" and doc.get("status")=="draft":
+            latest=api.get("/invoices/"+uid+".json")
+            if latest.get("status")=="draft":
+                return "waiting_original_finalization"
+            original=verify_effective(api,correction_index(api),record)
     corr=post_correction(api,journal,oid,revision,record,original,order,client)
     if corr:
         pending=pending_correction(journal,oid)
         require(pending is not None,"missing_correction_reservation")
         return resume_correction(api,journal,effects,oid,order,client,policy,pending)
     if not owned and not record["indexed_correction_uuids"]:
+        if consumer_release():
+            # Never mutate payment fields on a legacy invoice automatically.
+            if order["displayFinancialStatus"]=="PAID" and original.get("status")!="paid":
+                raise Hold("legacy_payment_manual_review")
+            return "complete"
         return deliver(api,effects,record["invoice_uuid"],"original",original,client,order,policy,False,oid)
     return "complete"
 
@@ -455,7 +487,7 @@ def batch():
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?))
             AND (? IS NULL OR e.order_id=?)
-          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 20""",(time.time()-60,pilot,pilot)).fetchall()
+          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 3""",(time.time()-60,pilot,pilot)).fetchall()
         groups={}
         for topic,eid,oid in events:
             groups.setdefault(oid,[]).append((topic,eid))
@@ -552,6 +584,16 @@ def self_test():
             doc["services"][1]["flat_rate_tax_symbol"]=None
             with self.assertRaisesRegex(Hold,"correction_flat_rate"):
                 verify_correction_readback(doc,self.uid,doc["notes"],record,target,original)
+        def test_consumer_release_guard(self):
+            with patch.dict(os.environ,{"UNIFIED_RELEASE_PROFILE":"paid-consumer","UNIFIED_FULL_RELEASE":"confirmed"}):
+                self.assertTrue(consumer_release())
+                consumer_guard({"billingAddress":{},"customAttributes":[]})
+                for client,doc in [
+                    ({"billingAddress":{"company":"TEST"}},None),
+                    ({"customAttributes":[{"key":"NIP","value":"1234563218"}]},None),
+                    ({},{"client_tax_code":"1234563218"})]:
+                    with self.assertRaisesRegex(Hold,"business_document_manual_review"):
+                        consumer_guard(client,doc)
         def test_live_disabled(self):
             with patch.dict(os.environ,{"UNIFIED_MODE":"preview"}):
                 with self.assertRaises(Hold):
