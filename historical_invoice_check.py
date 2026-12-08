@@ -4,6 +4,9 @@ Run interactively in Render Shell. Production inFakt credential is read via
 getpass only, never persisted or passed to the running application.
 """
 import getpass
+import json
+import os
+import tempfile
 import re
 import sys
 import unicodedata
@@ -65,7 +68,7 @@ def add_line(groups,title,qty,gross,tax):
     row[1]+=gross
     row[2]+=tax
 
-def original_line_check(oid,invoice,expected_total):
+def original_line_check(oid,invoice,expected_total,details=None):
     order=shopify_auth.graphql(ORIGINAL_SALES,{"id":"gid://shopify/Order/"+oid})["order"]
     if not order:
         return "line_history_unavailable"
@@ -104,6 +107,15 @@ def original_line_check(oid,invoice,expected_total):
             return "invoice_services_missing"
         for line in services:
             add_line(actual,line["name"],whole(line["quantity"]),whole(line["gross_price"]),whole(line["tax_price"]))
+        if details is not None:
+            common=expected.keys() & actual.keys()
+            details.update({
+                "max_abs_line_gross_delta":max((abs(actual[k][1]-expected[k][1]) for k in common),default=0),
+                "max_abs_line_tax_delta":max((abs(actual[k][2]-expected[k][2]) for k in common),default=0),
+                "gross_total_delta":sum(v[1] for v in actual.values())-sum(v[1] for v in expected.values()),
+                "tax_total_delta":sum(v[2] for v in actual.values())-sum(v[2] for v in expected.values()),
+                "missing_or_extra_names":len(expected.keys() ^ actual.keys()),
+            })
         if {k:v[0] for k,v in expected.items()}!={k:v[0] for k,v in actual.items()}:
             return "line_names_or_quantities_review"
         if {k:v[1] for k,v in expected.items()}!={k:v[1] for k,v in actual.items()}:
@@ -122,9 +134,35 @@ def identities(name,company,street,zip_code,city):
     address=(norm(street),norm(zip_code),norm(city))
     return {(n,*address) for n in names} if all(address) else set()
 
+def save_candidate_snapshot(snapshot):
+    """Write a private, separate audit snapshot, never the active ledger."""
+    directory="/var/data"
+    if not os.path.isdir(directory) or not os.path.ismount(directory):
+        raise RuntimeError("Persistent /var/data mount required; no audit snapshot saved")
+    fd,temp=tempfile.mkstemp(prefix=".historical-audit-",dir=directory)
+    target=os.path.join(directory,"historical-audit-"+uuid.uuid4().hex+".json")
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as handle:
+            json.dump(snapshot,handle,ensure_ascii=False,sort_keys=True,allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp,target)
+        dirfd=os.open(directory,os.O_RDONLY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        return target
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
 def main():
     if not sys.stdin.isatty():
         raise RuntimeError("Interactive Shell required")
+    if sys.argv[1:] not in ([],["--save-candidates"]):
+        raise RuntimeError("Use --save-candidates to save a separate local audit snapshot")
+    save_snapshot=sys.argv[1:]==["--save-candidates"]
     end=datetime.now(ZoneInfo("Europe/Warsaw"))
     start=end-timedelta(days=30)
     query="created_at:>='"+start.isoformat()+"' created_at:<='"+end.isoformat()+"'"
@@ -179,6 +217,9 @@ def main():
     claimed=defaultdict(set)
     unique_candidates={}
     seen=set()
+    unmatched_invoices=[]
+    candidate_rows=[]
+    delta_hist=Counter()
     # Fixed date filter and offset; do not assume limit>10 is honored.
     offset=0
     date_from=(start.date()-timedelta(days=1)).isoformat()
@@ -241,6 +282,7 @@ def main():
                 stats["ambiguous_candidate"]+=1
             else:
                 stats["no_candidate"]+=1
+                unmatched_invoices.append(uid)
         if page%5==0:
             print("HISTORY SCAN invoices:",len(seen),flush=True)
     else:
@@ -254,14 +296,31 @@ def main():
             stats["duplicate_candidate_review"]+=1
             continue
         time.sleep(0.15)
-        result=original_line_check(oid,invoice,orders[oid][0])
+        details={}
+        result=original_line_check(oid,invoice,orders[oid][0],details)
         stats[result]+=1
+        candidate_rows.append({"order_id":oid,"invoice_uuid":uid,"classification":result,"line_diagnostics":details})
+        if result in ("line_gross_rounding_review","line_vat_rounding_review") and details:
+            delta_hist[(result,details["max_abs_line_gross_delta"],details["max_abs_line_tax_delta"])]+=1
         if i%50==0:
             print("HISTORY LINE CHECKS:",i,"/",len(unique_candidates),flush=True)
     for k,v in sorted(stats.items()):
         print("HISTORY RESULT",k,"=",v,flush=True)
+    for (reason,gross,tax),count in sorted(delta_hist.items()):
+        print("HISTORY DELTA",reason,"max_line_gross_grosze=",gross,"max_line_vat_grosze=",tax,"orders=",count,flush=True)
     print("HISTORY FULL PAGINATION COMPLETED",flush=True)
-    print("HISTORY READ ONLY; NO IMPORT, DOCUMENTS OR SHOPIFY CHANGES",flush=True)
+    if save_snapshot:
+        target=save_candidate_snapshot({
+            "schema":1,"purpose":"unapproved_candidates_only","shop":shopify_auth.shop_domain(),
+            "start":start.isoformat(),"end":end.isoformat(),"stats":dict(stats),
+            "candidates":candidate_rows,
+            "unmatched_order_ids":sorted(set(orders)-set(claimed)),
+            "unmatched_invoice_uuids":sorted(unmatched_invoices),
+            "unresolved_claims":{oid:sorted(uids) for oid,uids in claimed.items() if len(uids)>1},
+        })
+        print("HISTORY SNAPSHOT SAVED:",target,flush=True)
+        print("HISTORY CANDIDATES SAVED:",len(candidate_rows),flush=True)
+    print("HISTORY READ ONLY; NO ACTIVE IMPORT, DOCUMENTS OR SHOPIFY CHANGES",flush=True)
 
 if __name__=="__main__":
     try:
