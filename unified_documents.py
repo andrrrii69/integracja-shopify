@@ -1,0 +1,302 @@
+"""Unified invoice/correction planning for the replacement integration.
+
+No network writes. Original invoices use actual Shopify sale agreements, not
+estimated discounts. Both original and corrective documents share the same
+durable operation journal; an ambiguous outcome is never retried automatically.
+"""
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from collections import Counter
+import shopify_auth
+from corrections import exact_service_rows, plan, money, shop_amount
+from historical_baselines import QUERY, shop_state, service, signature, NeedsReview
+from historical_preview import proposal
+from historical_balances_check import amounts
+from invoice_ledger import canonical, verified_uuid, LedgerConflict
+
+CLIENT_QUERY="""query InvoiceClient($id:ID!) {
+ order(id:$id) {
+  id createdAt updatedAt test email paymentGatewayNames
+  displayFinancialStatus cancelledAt customAttributes { key value }
+  billingAddress { firstName lastName company address1 address2 city zip countryCodeV2 }
+ }
+}"""
+ZONE=ZoneInfo("Europe/Warsaw")
+
+def require(ok,reason):
+    if not ok:
+        raise NeedsReview(reason)
+
+def dt(value):
+    return datetime.fromisoformat(value.replace("Z","+00:00"))
+
+def total(rows):
+    return tuple(sum(r[k] for r in rows) for k in ("gross_price","net_price","tax_price"))
+
+def original_plan(order,client,series="A"):
+    require(order["id"]==client["id"] and order["updatedAt"]==client["updatedAt"],"order_changed_during_read")
+    require(not client["test"] and not order["cancelledAt"] and not client["cancelledAt"],"test_or_cancelled")
+    require(len(order["agreements"]["nodes"])==1 and order["agreements"]["nodes"][0]["reason"]=="ORDER","original_already_edited")
+    require(order["displayFinancialStatus"]==client["displayFinancialStatus"],"payment_changed_during_read")
+    shop_rows,sales=shop_state(order)
+    rows=[]
+    for r in shop_rows:
+        pieces=exact_service_rows(r["key"],r["name"],r["quantity"],r["gross_price"],r["tax_price"],
+                                  Decimal(r["tax_symbol"])/100,"5.5")
+        require(len(pieces)==1,"split_original_line_requires_review")
+        rows.extend(pieces)
+    canonical(rows)
+    require(bool(rows) and total(rows)[0]>0,"empty_original")
+    require(len({signature(r) for r in rows})==len(rows),"indistinguishable_invoice_lines")
+    paid=money(shop_amount(order["netPaymentSet"]))
+    status=order["displayFinancialStatus"]
+    require(status in ("PAID","PENDING","AUTHORIZED","PARTIALLY_PAID"),"unsupported_payment_status")
+    require(0<=paid<=total(rows)[0],"payment_amount")
+    require((status!="PAID" or paid==total(rows)[0]) and
+            (status not in ("PENDING","AUTHORIZED") or paid==0) and
+            (status!="PARTIALLY_PAID" or 0<paid<total(rows)[0]),"payment_status_amount")
+    require(bool(client["paymentGatewayNames"]) and all("payu" in x.casefold() for x in client["paymentGatewayNames"]),"unsupported_payment_gateway")
+    a=client.get("billingAddress") or {}
+    require(a.get("countryCodeV2")=="PL" and all(a.get(k) for k in ("address1","city","zip")),"incomplete_or_foreign_address")
+    name=" ".join(filter(None,[a.get("firstName"),a.get("lastName")]))
+    company=(a.get("company") or "").strip()
+    require(bool(name or company),"missing_client_name")
+    attrs=client.get("customAttributes") or []
+    nipkeys={"nip","tax_id","taxid","vat_id","vatid","vat_number"}
+    def digits(s):
+        return "".join(c for c in s if c.isdigit())
+    values={digits(str(x["value"])) for x in attrs if x["key"].strip().casefold() in nipkeys and str(x.get("value") or "").strip()}
+    if company and len(digits(company))==10:
+        values.add(digits(company))
+    require(len(values)<=1,"conflicting_tax_ids")
+    nip=next(iter(values),"")
+    if nip:
+        require(len(nip)==10 and sum(int(x)*w for x,w in zip(nip,"657234567"))%11==int(nip[-1]),"invalid_nip")
+    require(not company or bool(nip),"company_without_verified_nip")
+    day=dt(client["createdAt"]).astimezone(ZONE).date().isoformat()
+    issue=datetime.now(ZONE).date().isoformat()
+    require(day<=issue,"future_sale_date")
+    payload={"invoice":{
+        "kind":"vat","sale_type":"merchandise","series":series,"status":"issued",
+        "sell_date":day,"issue_date":issue,"payment_due_date":day,
+        "payment_method":"payu","currency":"PLN","external_id":order["id"].rsplit("/",1)[-1],
+        "client_first_name":a.get("firstName") or "","client_last_name":a.get("lastName") or "",
+        "client_company_name":company or name,"client_street":" ".join(filter(None,[a.get("address1"),a.get("address2")])),
+        "client_city":a["city"],"client_post_code":a["zip"],"client_country":"PL",
+        "client_business_activity_kind":"other_business" if nip else "private_person",
+        "services":[{k:v for k,v in r.items() if k!="key"} for r in rows]}}
+    if nip:
+        payload["invoice"]["client_tax_code"]=nip
+    if paid:
+        payload["invoice"]["paid_price"]=paid
+    if client.get("email"):
+        payload["invoice"]["client_email"]=client["email"]
+    return payload,{"invoice_rows":rows,"shopify_rows":shop_rows,"sale_ids":sales,
+                    "shopify_updated_at":order["updatedAt"],"indexed_correction_uuids":[]}
+
+def read_order(oid):
+    require(str(oid).isdecimal(),"invalid_order_id")
+    gid="gid://shopify/Order/"+str(oid)
+    order=shopify_auth.graphql(QUERY,{"id":gid})["order"]
+    client=shopify_auth.graphql(CLIENT_QUERY,{"id":gid})["order"]
+    require(bool(order and client) and order["id"]==client["id"]==gid,"order_unavailable")
+    return order,client
+
+def correction_plan(record,original,order):
+    target,sales=shop_state(order)
+    require(not order["cancelledAt"] or not target,"cancelled_nonzero_balance")
+    result=proposal(record,target,sales)
+    if result["category"]=="no_change":
+        return None,record
+    merged={r["key"]:r for r in record["invoice_rows"]}
+    for r in result["before"]:
+        merged.pop(r["key"])
+    for r in result["after"]:
+        merged[r["key"]]=r
+    after=sorted(merged.values(),key=lambda x:x["key"])
+    canonical(after)
+    require(len({signature(r) for r in after})==len(after),"indistinguishable_invoice_lines")
+    require(all(r.get("flat_rate_tax_symbol")=="5.5" for r in after),"flat_rate")
+    payload=plan(original,record["invoice_rows"],after)
+    require(bool(payload),"empty_correction")
+    return payload,dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,shopify_updated_at=order["updatedAt"])
+
+def verify_original(doc,expected,marker,require_flat_rate=True):
+    require(doc.get("notes")==marker and doc.get("currency")=="PLN" and bool(doc.get("client_id")) and bool(doc.get("number")),"original_identity")
+    actual=[service(s) for s in doc["services"]]
+    rows=expected["invoice_rows"]
+    if not require_flat_rate:
+        rows=[{k:v for k,v in r.items() if k!="flat_rate_tax_symbol"} for r in rows]
+    require(Counter(map(signature,actual))==Counter(map(signature,rows)) and total(actual)==amounts(doc),"original_readback_mismatch")
+    return dict(expected,invoice_uuid=verified_uuid(doc["uuid"]),invoice_number=doc["number"])
+
+class Journal:
+    """One local journal for originals and corrections. Reserve before POST.
+    A reserved operation remains blocked after process failure/restart.
+    Payloads with personal data are not stored; only fiscal line state.
+    """
+    def __init__(self,path):
+        self.path=Path(path)
+        require(self.path.is_absolute() and self.path.parent.is_dir() and not self.path.is_symlink(),"unsafe_journal_path")
+        with self.tx() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS documents(
+             order_id TEXT PRIMARY KEY,invoice_uuid TEXT UNIQUE NOT NULL,revision INTEGER NOT NULL,record TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS operations(
+             id TEXT PRIMARY KEY,order_id TEXT NOT NULL,revision INTEGER NOT NULL,
+             kind TEXT NOT NULL CHECK(kind IN ('original','correction')),
+             status TEXT NOT NULL CHECK(status IN ('reserved','verified')),
+             target TEXT NOT NULL,remote_uuid TEXT UNIQUE,UNIQUE(order_id,revision))""")
+    @contextmanager
+    def tx(self):
+        db=sqlite3.connect(self.path,timeout=10,isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    def state(self,oid):
+        with self.tx() as db:
+            r=db.execute("SELECT revision,record FROM documents WHERE order_id=?",(str(oid),)).fetchone()
+            return (r[0],json.loads(r[1])) if r else None
+    def seed(self,oid,record):
+        """Use only for an externally verified staged original/effective state."""
+        oid=str(oid)
+        canonical(record["invoice_rows"])
+        uid=verified_uuid(record["invoice_uuid"])
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM operations WHERE order_id=? AND status='reserved'",(oid,)).fetchone():
+                raise LedgerConflict("Unresolved operation")
+            old=db.execute("SELECT invoice_uuid,record FROM documents WHERE order_id=?",(oid,)).fetchone()
+            if old:
+                if old[0]!=uid:
+                    raise LedgerConflict("Different original")
+                return False
+            db.execute("INSERT INTO documents VALUES(?,?,0,?)",(oid,uid,json.dumps(record,sort_keys=True)))
+        return True
+    def reserve(self,oid,revision,kind,target):
+        oid=str(oid)
+        require(oid.isdecimal(),"invalid_order_id")
+        canonical(target["invoice_rows"])
+        with self.tx() as db:
+            old=db.execute("SELECT revision FROM documents WHERE order_id=?",(oid,)).fetchone()
+            if db.execute("SELECT 1 FROM operations WHERE order_id=? AND status='reserved'",(oid,)).fetchone():
+                raise LedgerConflict("Unresolved operation")
+            if (kind=="original" and (old or revision!=-1)) or (kind=="correction" and (not old or old[0]!=revision)):
+                raise LedgerConflict("Original exists or stale revision")
+            op=str(uuid.uuid4())
+            db.execute("INSERT INTO operations VALUES(?,?,?,?,'reserved',?,NULL)",
+                       (op,oid,revision,kind,json.dumps(target,sort_keys=True)))
+            return op
+    def confirm(self,op,remote_uuid,verified):
+        """Caller must verify remote document and complete effective state first."""
+        remote_uuid=verified_uuid(remote_uuid)
+        canonical(verified["invoice_rows"])
+        with self.tx() as db:
+            r=db.execute("SELECT order_id,revision,kind,status,target,remote_uuid FROM operations WHERE id=?",(op,)).fetchone()
+            if not r:
+                raise LedgerConflict("Unknown operation")
+            oid,rev,kind,status,target,prior=r
+            if status=="verified":
+                if prior==remote_uuid:
+                    return False
+                raise LedgerConflict("Different remote UUID")
+            target=json.loads(target)
+            for k in ("invoice_rows","shopify_rows","sale_ids","shopify_updated_at"):
+                if target[k]!=verified[k]:
+                    raise LedgerConflict("Verified state differs from target")
+            old=db.execute("SELECT invoice_uuid,revision,record FROM documents WHERE order_id=?",(oid,)).fetchone()
+            if kind=="original":
+                if old or verified["invoice_uuid"]!=remote_uuid or verified["indexed_correction_uuids"]:
+                    raise LedgerConflict("Original verification mismatch")
+                db.execute("INSERT INTO documents VALUES(?,?,0,?)",(oid,remote_uuid,json.dumps(verified,sort_keys=True)))
+            else:
+                if not old or old[0]!=verified["invoice_uuid"] or old[1]!=rev or remote_uuid==old[0]:
+                    raise LedgerConflict("Correction revision mismatch")
+                history=set(json.loads(old[2])["indexed_correction_uuids"])
+                if remote_uuid in history or set(verified["indexed_correction_uuids"])!=history|{remote_uuid}:
+                    raise LedgerConflict("Correction history mismatch")
+                db.execute("UPDATE documents SET revision=revision+1,record=? WHERE order_id=?",
+                           (json.dumps(verified,sort_keys=True),oid))
+            db.execute("UPDATE operations SET status='verified',remote_uuid=? WHERE id=?",(remote_uuid,op))
+        return True
+
+def self_test():
+    import tempfile
+    import unittest
+    def bag(value):
+        return {"shopMoney":{"amount":value,"currencyCode":"PLN"}}
+    def fixture():
+        sale={"id":"sale1","actionType":"ORDER","lineType":"PRODUCT","quantity":1,
+              "totalAmount":bag("123.00"),"totalTaxAmount":bag("23.00"),
+              "taxes":[{"taxLine":{"rate":.23},"amount":bag("23.00")}],
+              "lineItem":{"id":"gid://shopify/LineItem/1","title":"TEST"}}
+        order={"id":"gid://shopify/Order/123","updatedAt":"2026-12-08T10:00:00Z",
+               "cancelledAt":None,"displayFinancialStatus":"PAID","currentTotalPriceSet":bag("123.00"),
+               "currentTotalTaxSet":bag("23.00"),"netPaymentSet":bag("123.00"),
+               "agreements":{"pageInfo":{"hasNextPage":False},"nodes":[{"reason":"ORDER","sales":{"pageInfo":{"hasNextPage":False},"nodes":[sale]}}]}}
+        client={k:order[k] for k in ("id","updatedAt","cancelledAt","displayFinancialStatus")}
+        client.update(test=False,createdAt=order["updatedAt"],paymentGatewayNames=["PayU"],email=None,customAttributes=[],
+                      billingAddress={"firstName":"Test","lastName":"Testowy","address1":"Testowa 1","zip":"00-001","city":"Warszawa","countryCodeV2":"PL"})
+        return order,client
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            self.o,self.c=fixture()
+            self.p,self.r=original_plan(self.o,self.c)
+        def test_amount(self):
+            self.assertEqual(total(self.r["invoice_rows"]),(12300,10000,2300))
+            self.assertEqual(self.p["invoice"]["paid_price"],12300)
+        def test_changed_order(self):
+            self.c["updatedAt"]="2026-12-08T10:01:00Z"
+            with self.assertRaises(NeedsReview):
+                original_plan(self.o,self.c)
+        def test_invalid_payment(self):
+            self.o["netPaymentSet"]=bag("100.00")
+            with self.assertRaises(NeedsReview):
+                original_plan(self.o,self.c)
+        def test_test_order(self):
+            self.c["test"]=True
+            with self.assertRaises(NeedsReview):
+                original_plan(self.o,self.c)
+        def test_original_reservation_restart_and_correction(self):
+            with tempfile.TemporaryDirectory() as d:
+                path=str(Path(d)/"test.sqlite")
+                j=Journal(path)
+                op=j.reserve("123",-1,"original",self.r)
+                with self.assertRaises(LedgerConflict):
+                    Journal(path).reserve("123",-1,"original",self.r)
+                uid=str(uuid.uuid4())
+                record=dict(self.r,invoice_uuid=uid,invoice_number="1/TEST")
+                j.confirm(op,uid,record)
+                self.assertEqual(j.state("123")[0],0)
+                with self.assertRaises(LedgerConflict):
+                    j.reserve("123",-1,"original",self.r)
+                target=dict(record,invoice_rows=[],shopify_rows=[],sale_ids=["sale1","sale2"])
+                op2=j.reserve("123",0,"correction",target)
+                cid=str(uuid.uuid4())
+                j.confirm(op2,cid,dict(target,indexed_correction_uuids=[cid]))
+                self.assertEqual(j.state("123")[0],1)
+        def test_readback_mismatch(self):
+            doc={"uuid":str(uuid.uuid4()),"number":"1/TEST","client_id":42,"currency":"PLN",
+                 "notes":"marker","services":self.r["invoice_rows"],"gross_price":12301,"net_price":10000,"tax_price":2300}
+            with self.assertRaises(NeedsReview):
+                verify_original(doc,self.r,"marker")
+    result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests))
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+if __name__=="__main__":
+    import sys
+    if sys.argv[1:]!=["--self-test"]:
+        raise SystemExit("Use --self-test. This module cannot issue documents.")
+    self_test()
