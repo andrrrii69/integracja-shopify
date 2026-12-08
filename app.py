@@ -809,13 +809,19 @@ def correction_webhook():
         abort(401)
     if corrections.mode() != 'preview':
         return 'Corrections disabled', 503
+    import shopify_auth
+    if request.headers.get('X-Shopify-Shop-Domain', '').strip().lower() != shopify_auth.shop_domain():
+        abort(403)
     topic = request.path.removeprefix('/webhook/')
     if request.headers.get('X-Shopify-Topic') != topic:
         abort(400)
     try:
-        corrections.enqueue(topic, request.headers.get('X-Shopify-Event-Id', ''), request.get_json())
+        corrections.enqueue(topic, request.headers.get('X-Shopify-Event-Id', ''), request.get_json(silent=True))
     except corrections.ReviewRequired:
         return 'Invalid event', 400
+    except (sqlite3.Error, RuntimeError):
+        app.logger.error('Correction event could not be stored')
+        return 'Queue unavailable', 503
     return '', 200
 
 
