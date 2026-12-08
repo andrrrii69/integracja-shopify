@@ -1,4 +1,4 @@
-"""Read-only sample of historical invoice matches. No imports, no document writes.
+"""Read-only 30-day historical invoice audit. No imports, no document writes.
 
 Run interactively in Render Shell. Production inFakt credential is read via
 getpass only, never persisted or passed to the running application.
@@ -8,6 +8,8 @@ import re
 import sys
 import unicodedata
 import uuid
+import time
+from decimal import Decimal
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -25,6 +27,93 @@ QUERY="""query HistoricalOrders($q:String!, $cursor:String) {
  }
 }"""
 
+ORIGINAL_SALES="""query OriginalSales($id:ID!) {
+ order(id:$id) {
+  agreements(first:30) {
+   pageInfo { hasNextPage }
+   nodes { reason sales(first:50) {
+    pageInfo { hasNextPage }
+    nodes {
+     id actionType lineType quantity
+     totalAmount { shopMoney { amount currencyCode } }
+     totalTaxAmount { shopMoney { amount currencyCode } }
+     ... on ProductSale { lineItem { title } }
+     ... on ShippingLineSale { shippingLine { title } }
+    }
+   } }
+  }
+ }
+}"""
+
+def title_key(value):
+    return " ".join(unicodedata.normalize("NFC",str(value or "")).split()).casefold()
+
+def whole(value):
+    d=Decimal(str(value))
+    if not d.is_finite() or d!=d.to_integral_value():
+        raise ValueError("Nonintegral invoice value")
+    return int(d)
+
+def add_line(groups,title,qty,gross,tax):
+    key=title_key(title)
+    if not key or qty<=0 or gross<0 or tax<0 or tax>gross:
+        raise ValueError("Unsupported line")
+    if gross==0 and tax==0:
+        return
+    row=groups[key]
+    row[0]+=qty
+    row[1]+=gross
+    row[2]+=tax
+
+def original_line_check(oid,invoice,expected_total):
+    order=shopify_auth.graphql(ORIGINAL_SALES,{"id":"gid://shopify/Order/"+oid})["order"]
+    if not order:
+        return "line_history_unavailable"
+    conn=order["agreements"]
+    if conn["pageInfo"]["hasNextPage"]:
+        return "line_history_pagination_review"
+    orig=[a for a in conn["nodes"] if a["reason"]=="ORDER"]
+    if len(orig)!=1 or orig[0]["sales"]["pageInfo"]["hasNextPage"]:
+        return "line_history_pagination_review"
+    sales=orig[0]["sales"]["nodes"]
+    if len({s["id"] for s in sales})!=len(sales):
+        return "line_history_duplicate_review"
+    expected=defaultdict(lambda:[0,0,0])
+    actual=defaultdict(lambda:[0,0,0])
+    try:
+        for sale in sales:
+            gross=money(shop_amount(sale["totalAmount"]))
+            tax=money(shop_amount(sale["totalTaxAmount"]))
+            if not gross and not tax:
+                continue
+            if sale["actionType"]!="ORDER":
+                return "line_history_action_review"
+            if sale["lineType"]=="PRODUCT" and sale.get("lineItem"):
+                title=sale["lineItem"]["title"]
+                qty=whole(sale["quantity"])
+            elif sale["lineType"]=="SHIPPING" and sale.get("shippingLine"):
+                title="Wysyłka - "+sale["shippingLine"]["title"]
+                qty=1
+            else:
+                return "line_history_type_review"
+            add_line(expected,title,qty,gross,tax)
+        if sum(v[1] for v in expected.values())!=expected_total:
+            return "original_sales_total_review"
+        services=invoice.get("services")
+        if not isinstance(services,list):
+            return "invoice_services_missing"
+        for line in services:
+            add_line(actual,line["name"],whole(line["quantity"]),whole(line["gross_price"]),whole(line["tax_price"]))
+        if {k:v[0] for k,v in expected.items()}!={k:v[0] for k,v in actual.items()}:
+            return "line_names_or_quantities_review"
+        if {k:v[1] for k,v in expected.items()}!={k:v[1] for k,v in actual.items()}:
+            return "line_gross_rounding_review"
+        if dict(expected)!=dict(actual):
+            return "line_vat_rounding_review"
+        return "line_exact_candidate"
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        return "line_format_review"
+
 def norm(value):
     return "".join(c for c in unicodedata.normalize("NFKC",str(value or "")).casefold() if c.isalnum())
 
@@ -36,8 +125,9 @@ def identities(name,company,street,zip_code,city):
 def main():
     if not sys.stdin.isatty():
         raise RuntimeError("Interactive Shell required")
-    start=datetime.now(ZoneInfo("Europe/Warsaw"))-timedelta(days=30)
-    query="created_at:>='"+start.isoformat()+"'"
+    end=datetime.now(ZoneInfo("Europe/Warsaw"))
+    start=end-timedelta(days=30)
+    query="created_at:>='"+start.isoformat()+"' created_at:<='"+end.isoformat()+"'"
     orders={}
     by_signature=defaultdict(set)
     cursor=None
@@ -45,7 +135,7 @@ def main():
         conn=shopify_auth.graphql(QUERY,{"q":query,"cursor":cursor})["orders"]
         for o in conn["nodes"]:
             created=datetime.fromisoformat(o["createdAt"].replace("Z","+00:00"))
-            if created<start:
+            if created<start or created>end:
                 continue
             oid=o["id"].rsplit("/",1)[-1]
             amount=money(shop_amount(o["originalTotalPriceSet"]))
@@ -70,55 +160,107 @@ def main():
     session=requests.Session()
     session.headers.update({"X-inFakt-ApiKey":key,"Accept":"application/json"})
     def get(path,params=None):
-        response=session.get(BASE+path,params=params,timeout=25,allow_redirects=False)
-        if response.status_code!=200:
-            raise RuntimeError("inFakt GET HTTP "+str(response.status_code))
-        return response.json()
-    listing=get("/invoices.json",{"limit":30})
-    items=listing if isinstance(listing,list) else listing.get("entities",listing.get("items"))
-    if not isinstance(items,list):
-        raise RuntimeError("Unexpected invoice list format")
+        for attempt in range(4):
+            time.sleep(0.25)
+            response=session.get(BASE+path,params=params,timeout=25,allow_redirects=False)
+            if response.status_code==429 and attempt<3:
+                try:
+                    delay=min(60,max(2,int(response.headers.get("Retry-After","5"))))
+                except ValueError:
+                    delay=5
+                print("HISTORY RATE LIMIT; retrying read",flush=True)
+                time.sleep(delay)
+                continue
+            if response.status_code!=200:
+                raise RuntimeError("inFakt GET HTTP "+str(response.status_code))
+            return response.json()
+        raise RuntimeError("inFakt read retry limit")
     stats=Counter()
     claimed=defaultdict(set)
-    for item in items[:30]:
-        uid=str(uuid.UUID(str(item["uuid"])))
-        inv=get("/invoices/"+uid+".json")
-        if inv.get("currency")!="PLN" or inv.get("kind") not in (None,"vat"):
-            stats["unsupported_type_or_currency"]+=1
-            continue
-        date=inv.get("sale_date") or inv.get("invoice_date")
-        if not isinstance(date,str) or date<start.date().isoformat():
-            stats["outside_period_or_missing_date"]+=1
-            continue
-        raw=inv.get("gross_price")
-        if type(raw) is not int:
-            stats["unverified_amount_format"]+=1
-            continue
-        stats["in_scope"]+=1
-        ext=str(inv.get("external_id") or "")
-        if re.fullmatch(r"[0-9]+",ext):
-            stats["external_id_present"]+=1
-            if ext in orders and raw==orders[ext][0] and date in orders[ext][1]:
-                stats["external_id_amount_date_match"]+=1
-                claimed[ext].add(uid)
+    unique_candidates={}
+    seen=set()
+    # Fixed date filter and offset; do not assume limit>10 is honored.
+    offset=0
+    date_from=(start.date()-timedelta(days=1)).isoformat()
+    date_to=(end.date()+timedelta(days=1)).isoformat()
+    for page in range(250):
+        listing=get("/invoices.json",{"limit":10,"offset":offset,
+            "q[invoice_date_gteq]":date_from,"q[invoice_date_lteq]":date_to})
+        items=listing if isinstance(listing,list) else listing.get("entities",listing.get("items"))
+        if not isinstance(items,list):
+            raise RuntimeError("Unexpected invoice list format")
+        if not items:
+            break
+        ids=[str(uuid.UUID(str(item["uuid"]))) for item in items]
+        if len(set(ids))!=len(ids) or set(ids)&seen:
+            raise RuntimeError("Invoice pagination repeated rows; audit incomplete")
+        seen.update(ids)
+        offset+=len(ids)
+        for item,uid in zip(items,ids):
+            issue=item.get("invoice_date")
+            if isinstance(issue,str) and not date_from<=issue<=date_to:
+                raise RuntimeError("Invoice date filter not honored; audit incomplete")
+            # Verify details rather than relying on fields omitted from list response.
+            inv=get("/invoices/"+uid+".json")
+            if inv.get("uuid")!=uid:
+                raise RuntimeError("Invoice readback UUID mismatch")
+            if inv.get("currency")!="PLN" or inv.get("kind") not in (None,"vat"):
+                stats["unsupported_type_or_currency"]+=1
+                continue
+            date=inv.get("sale_date") or inv.get("invoice_date")
+            if not isinstance(date,str) or not date_from<=date<=date_to:
+                stats["outside_period_or_missing_date"]+=1
+                continue
+            raw=inv.get("gross_price")
+            if type(raw) is not int:
+                stats["unverified_amount_format"]+=1
+                continue
+            stats["in_scope"]+=1
+            name=" ".join(filter(None,[inv.get("client_first_name"),inv.get("client_last_name")]))
+            candidates=set()
+            for identity in identities(name,inv.get("client_company_name"),inv.get("client_street"),inv.get("client_post_code"),inv.get("client_city")):
+                candidates.update(by_signature.get((date,raw,identity),set()))
+            ext=str(inv.get("external_id") or "")
+            if re.fullmatch(r"[0-9]+",ext):
+                stats["external_id_present"]+=1
+                if candidates=={ext}:
+                    stats["external_id_identity_amount_date_match"]+=1
+                else:
+                    stats["external_id_unverified"]+=1
+                    for oid in candidates|({ext} if ext in orders else set()):
+                        claimed[oid].add(uid)
+                    continue
             else:
-                stats["external_id_unverified"]+=1
-            continue
-        stats["external_id_absent"]+=1
-        name=" ".join(filter(None,[inv.get("client_first_name"),inv.get("client_last_name")]))
-        candidates=set()
-        for identity in identities(name,inv.get("client_company_name"),inv.get("client_street"),inv.get("client_post_code"),inv.get("client_city")):
-            candidates.update(by_signature.get((date,raw,identity),set()))
-        if len(candidates)==1:
-            stats["unique_identity_date_amount_candidate"]+=1
-            claimed[next(iter(candidates))].add(uid)
-        elif candidates:
-            stats["ambiguous_candidate"]+=1
-        else:
-            stats["no_candidate"]+=1
+                stats["external_id_absent"]+=1
+            for oid in candidates:
+                claimed[oid].add(uid)
+            if len(candidates)==1:
+                stats["unique_identity_date_amount_candidate"]+=1
+                unique_candidates[uid]=(next(iter(candidates)),{"services":inv.get("services")})
+            elif candidates:
+                stats["ambiguous_candidate"]+=1
+            else:
+                stats["no_candidate"]+=1
+        if page%5==0:
+            print("HISTORY SCAN invoices:",len(seen),flush=True)
+    else:
+        raise RuntimeError("Invoice pagination limit reached; audit incomplete")
+    stats["invoices_scanned"]=len(seen)
     stats["orders_with_multiple_invoice_candidates"]=sum(len(v)>1 for v in claimed.values())
+    stats["orders_without_invoice_candidate"]=len(set(orders)-set(claimed))
+    # A unique candidate must be unique in both directions. No automatic import.
+    for i,(uid,(oid,invoice)) in enumerate(unique_candidates.items(),1):
+        if len(claimed[oid])!=1:
+            stats["duplicate_candidate_review"]+=1
+            continue
+        time.sleep(0.15)
+        result=original_line_check(oid,invoice,orders[oid][0])
+        stats[result]+=1
+        if i%50==0:
+            print("HISTORY LINE CHECKS:",i,"/",len(unique_candidates),flush=True)
     for k,v in sorted(stats.items()):
         print("HISTORY RESULT",k,"=",v,flush=True)
+    print("HISTORY FULL PAGINATION COMPLETED",flush=True)
     print("HISTORY READ ONLY; NO IMPORT, DOCUMENTS OR SHOPIFY CHANGES",flush=True)
 
 if __name__=="__main__":
