@@ -15,9 +15,9 @@ def main():
         sha,shop,start,end=db.execute("SELECT snapshot_sha,shop,window_start,window_end FROM audit_metadata WHERE id=1").fetchone()
         assert shop==shopify_auth.shop_domain()
         links=dict(db.execute("SELECT order_id,status FROM historical_links"))
-    with read("historical_baselines.sqlite3") as db:
-        baselines=dict(db.execute("SELECT order_id,status FROM baseline_candidates WHERE snapshot_sha=?",(sha,)))
-        print("BASELINES:",dict(Counter(baselines.values())))
+    from staged_registry import load
+    records,links=load()
+    print("STAGED BASELINES TOTAL:",len(records))
     with read("corrections.sqlite3") as db:
         print("EVENTS:",db.execute("SELECT COUNT(*) FROM correction_events").fetchone()[0])
         print("PREVIEW RESULTS:",db.execute("SELECT category,COUNT(*) FROM queue_preview_results GROUP BY category").fetchall())
