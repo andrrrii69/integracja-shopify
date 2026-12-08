@@ -775,7 +775,7 @@ def healthcheck() -> Tuple[str, int]:
 def orders_create() -> Tuple[str, int]:
     # This branch is a preview-only receiver. Never fall back to the legacy
     # invoice writer, even if a mode is missing, invalid or accidentally off.
-    return 'Invoice creation disabled on preview receiver', 503
+    return correction_webhook()
 
 
 @app.route('/webhook/orders/cancelled', methods=['POST'])
