@@ -773,6 +773,9 @@ def healthcheck() -> Tuple[str, int]:
 
 @app.route('/webhook/orders/create', methods=['POST'])
 def orders_create() -> Tuple[str, int]:
+    # The preview receiver must never issue an invoice from a real order.
+    if corrections.mode() == 'preview':
+        return 'Invoice creation disabled in preview', 503
     raw = request.get_data()
     signature = request.headers.get('X-Shopify-Hmac-Sha256', '')
     if not verify_shopify_webhook(raw, signature):
