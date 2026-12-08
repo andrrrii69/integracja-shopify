@@ -17,8 +17,10 @@ def shop_domain():
 def token(force=False):
     global _cached
     shop = shop_domain()
-    client_id = os.environ["SHOPIFY_CLIENT_ID"]
-    secret = os.environ["SHOPIFY_CLIENT_SECRET"]
+    client_id = os.environ["SHOPIFY_CLIENT_ID"].strip()
+    secret = os.environ["SHOPIFY_CLIENT_SECRET"].strip()
+    if not client_id or not secret:
+        raise RuntimeError("Empty Shopify credentials")
     with _lock:
         if not force and _cached and _cached[0:2] == (shop, client_id) and time.monotonic() < _cached[3]:
             return _cached[2]
@@ -26,7 +28,16 @@ def token(force=False):
             data={"grant_type":"client_credentials","client_id":client_id,"client_secret":secret},
             timeout=15,allow_redirects=False)
         if r.status_code != 200:
-            raise RuntimeError("Shopify token HTTP "+str(r.status_code))
+            # Report only recognized error codes, never arbitrary response text.
+            try:
+                error = r.json().get("error")
+            except (ValueError, AttributeError):
+                error = None
+            allowed = {"app_not_installed", "shop_not_permitted", "invalid_client",
+                       "invalid_grant", "invalid_request", "unauthorized_client",
+                       "unsupported_grant_type", "invalid_scope", "access_denied"}
+            code = error if isinstance(error, str) and error in allowed else "unrecognized_error"
+            raise RuntimeError("Shopify token HTTP "+str(r.status_code)+"; code="+code)
         data = r.json()
         access = data.get("access_token")
         lifetime = int(data.get("expires_in",0))
