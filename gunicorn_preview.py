@@ -22,7 +22,7 @@ workers=1
 
 def configured():
     return (os.getenv("CORRECTIONS_MODE")=="preview" and
-            os.getenv("INFAKT_HOST")=="api.sandbox-infakt.pl" and
+            ((os.getenv("UNIFIED_MODE","preview")=="preview" and os.getenv("INFAKT_HOST")=="api.sandbox-infakt.pl") or (os.getenv("UNIFIED_MODE")=="live" and os.getenv("INFAKT_HOST")=="api.infakt.pl")) and
             os.getenv("CORRECTIONS_DB_PATH")==str(ROOT/"corrections.sqlite3") and ROOT.is_mount())
 
 def record(status,detail):
@@ -36,7 +36,9 @@ def record(status,detail):
                    (datetime.now(timezone.utc).isoformat(),status,detail))
 
 def run_batch():
-    proc=subprocess.run([sys.executable,"queue_preview.py","--once","--limit","10"],
+    live=os.getenv("UNIFIED_MODE")=="live"
+    command=[sys.executable,"unified_worker.py","--once"] if live else [sys.executable,"queue_preview.py","--once","--limit","10"]
+    proc=subprocess.run(command,
                         capture_output=True,text=True,timeout=240,check=False,
                         cwd=str(Path(__file__).resolve().parent))
     # Do not log raw API responses, traceback data, credentials or customer info.
@@ -46,6 +48,9 @@ def run_batch():
     if proc.returncode:
         record("error","exit="+str(proc.returncode))
         return False
+    if live:
+        record("ok","live batch completed; inspect unified_event_results")
+        return True
     if "PREVIEW ONLY; ALL OPERATIONAL EVENTS RETAINED; NO INFAKT OR SHOPIFY WRITES" not in proc.stdout:
         record("error","missing completion marker")
         return False
