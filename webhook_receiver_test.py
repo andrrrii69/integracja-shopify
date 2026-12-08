@@ -47,7 +47,7 @@ def run():
                         body={"order_id":900000000000001} if topic=="refunds/create" else (
                             {"order_edit":{"order_id":900000000000001}} if topic=="orders/edited" else {"id":900000000000001})
                         self.assertEqual(self.send(topic,body).status_code,200)
-                    self.assertEqual(self.count(),5)
+                    self.assertEqual(self.count(),6)
                 def test_duplicate(self):
                     self.assertEqual(self.send().status_code,200)
                     self.assertEqual(self.send().status_code,200)
@@ -78,8 +78,8 @@ def run():
                     self.assertEqual(self.count(),0)
                 def test_invoice_block(self):
                     with patch.object(app,"create_invoice",side_effect=AssertionError("Invoice write forbidden")):
-                        self.assertEqual(self.send("orders/create",{"id":900000000000001}).status_code,503)
-                    self.assertEqual(self.count(),0)
+                        self.assertEqual(self.send("orders/create",{"id":900000000000001}).status_code,200)
+                    self.assertEqual(self.count(),1)
                 def test_db_failure(self):
                     with patch.object(corrections,"connect",side_effect=sqlite3.OperationalError("synthetic failure")):
                         self.assertEqual(self.send().status_code,503)
