@@ -10,7 +10,7 @@ import requests
 import sys
 import shopify_auth
 
-TOPICS = {"orders/cancelled", "orders/edited", "refunds/create", "orders/updated", "orders/paid"}
+TOPICS = {"orders/create", "orders/cancelled", "orders/edited", "refunds/create", "orders/updated", "orders/paid"}
 FIELDS = ("name", "tax_symbol", "quantity", "unit_net_price", "unit", "flat_rate_tax_symbol", "net_price", "tax_price", "gross_price")
 QUERY = """query CurrentOrder($id: ID!) {
  order(id: $id) {
