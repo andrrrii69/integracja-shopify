@@ -3,6 +3,7 @@ Checks only orders created after the original audit, plus queued unmapped IDs.
 No production invoice writes, no Shopify mutations, no automatic retries of writes.
 """
 import getpass
+import json
 import os
 import sqlite3
 import sys
@@ -48,8 +49,46 @@ def get_all_orders(start,end):
         cursor=conn["pageInfo"]["endCursor"]
     raise RuntimeError("Incomplete order scan")
 
+def save_stage(sha,shop,rows,linked):
+    """Atomic append-only local staging. Existing baselines are never replaced."""
+    path=ROOT/"cutover_baselines.sqlite3"
+    require(not path.is_symlink(),"Unexpected database symlink")
+    old=os.umask(0o077)
+    try:
+        db=sqlite3.connect(path,timeout=10)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS metadata (
+                id INTEGER PRIMARY KEY CHECK(id=1), snapshot_sha TEXT NOT NULL, shop TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS cutover_baselines (
+                order_id TEXT PRIMARY KEY, invoice_uuid TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)""")
+            db.execute("INSERT OR IGNORE INTO metadata VALUES(1,?,?)",(sha,shop))
+            require(db.execute("SELECT snapshot_sha,shop FROM metadata WHERE id=1").fetchone()==(sha,shop),"Staging metadata mismatch")
+            used={u for u in linked.values() if u}
+            added=0
+            for oid,uid,payload in rows:
+                require(oid not in linked and uid not in used,"Historical link conflict")
+                prior=db.execute("SELECT invoice_uuid FROM cutover_baselines WHERE order_id=?",(oid,)).fetchone()
+                if prior:
+                    require(prior==(uid,),"Changed candidate identity; manual review required")
+                    continue
+                db.execute("INSERT INTO cutover_baselines VALUES(?,?,?)",(oid,uid,payload))
+                added+=1
+            require(db.execute("PRAGMA quick_check").fetchone()[0]=="ok","Staging integrity failure")
+            total=db.execute("SELECT COUNT(*) FROM cutover_baselines").fetchone()[0]
+            db.commit()
+            print("CUTOVER STAGED NEW:",added,flush=True)
+            print("CUTOVER STAGED TOTAL:",total,flush=True)
+        finally:
+            db.close()
+    finally:
+        os.umask(old)
+
+
 def main():
-    require(sys.argv[1:]==["--check"],"Use --check")
+    require(sys.argv[1:] in (["--check"],["--stage"]),"Use --check or --stage")
+    stage=sys.argv[1:]==["--stage"]
     require(ROOT.is_mount() and os.getenv("CORRECTIONS_MODE")=="preview" and
             os.getenv("INFAKT_HOST")=="api.sandbox-infakt.pl","Preview/Sandbox runtime required")
     with read("historical_links.sqlite3") as db:
@@ -139,6 +178,7 @@ def main():
         require(isinstance(ref,str) and bool(ref.strip()),"Missing correction reference")
         refs.add(ref.strip())
     stats=Counter()
+    staged=[]
     for oid in sorted(gaps):
         category="review"
         reason="ambiguous_identity"
@@ -161,11 +201,12 @@ def main():
                     o=shopify_auth.graphql(STATE_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
                     require(o and o["id"]=="gid://shopify/Order/"+oid,"Order missing")
                     require(not o.get("cancelledAt") and all(a["reason"]=="ORDER" for a in o["agreements"]["nodes"]),"Changed order requires review")
-                    expected,_=shop_state(o)
+                    expected,sales=shop_state(o)
                     actual=[service(s) for s in inv["services"]]
                     require(all(s.get("flat_rate_tax_symbol")=="5.5" for s in actual),"Flat rate not verified")
                     require(tuple(sum(s[k] for s in actual) for k in ("gross_price","net_price","tax_price"))==amounts(inv),"Invoice totals")
-                    map_rows(actual,expected,kind=="rounding_candidate")
+                    mapped=map_rows(actual,expected,kind=="rounding_candidate")
+                    staged.append((oid,inv["uuid"],json.dumps({"invoice_number":inv["number"],"invoice_rows":mapped,"shopify_rows":expected,"sale_ids":sales,"shopify_updated_at":o["updatedAt"],"indexed_correction_uuids":[],"checked_at":now.isoformat()},sort_keys=True,ensure_ascii=False)))
                     category="candidate"
                     reason="verified_current_lines"
                 except (ValueError,TypeError,KeyError,ArithmeticError,RuntimeError) as exc:
@@ -174,6 +215,8 @@ def main():
         print("CUTOVER ORDER",oid,category,reason,flush=True)
     for k,v in sorted(stats.items()):
         print("CUTOVER RESULT",k,"=",v,flush=True)
+    if stage:
+        save_stage(sha,shop,staged,linked)
     print("CUTOVER CANDIDATES ONLY; NO ACTIVE IMPORT OR REMOTE WRITES",flush=True)
 
 if __name__=="__main__":
