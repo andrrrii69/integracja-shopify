@@ -77,7 +77,7 @@ def original_plan(order,client,series="A"):
     require(len(values)<=1,"conflicting_tax_ids")
     nip=next(iter(values),"")
     if nip:
-        require(len(nip)==10 and sum(int(x)*w for x,w in zip(nip,"657234567"))%11==int(nip[-1]),"invalid_nip")
+        require(len(nip)==10 and sum(int(x)*int(w) for x,w in zip(nip,"657234567"))%11==int(nip[-1]),"invalid_nip")
     require(not company or bool(nip),"company_without_verified_nip")
     day=dt(client["createdAt"]).astimezone(ZONE).date().isoformat()
     issue=datetime.now(ZONE).date().isoformat()
@@ -260,6 +260,11 @@ def self_test():
             self.c["updatedAt"]="2026-12-08T10:01:00Z"
             with self.assertRaises(NeedsReview):
                 original_plan(self.o,self.c)
+        def test_valid_nip(self):
+            self.c["billingAddress"]["company"]="TEST FIRMA"
+            self.c["customAttributes"]=[{"key":"NIP","value":"1234563218"}]
+            p,_=original_plan(self.o,self.c)
+            self.assertEqual(p["invoice"]["client_tax_code"],"1234563218")
         def test_invalid_payment(self):
             self.o["netPaymentSet"]=bag("100.00")
             with self.assertRaises(NeedsReview):
