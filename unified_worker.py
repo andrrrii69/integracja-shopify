@@ -7,6 +7,10 @@ import sqlite3
 import time
 import sys
 import argparse
+import hashlib
+import re
+from decimal import Decimal, InvalidOperation
+from historical_invoice_check import identities
 from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter
@@ -100,7 +104,56 @@ def payment_date(oid,order):
     require(sum(money(shop_amount(x["amountSet"])) for x in captures)==money(shop_amount(order["netPaymentSet"])),"payment_transaction_total")
     return max(dt(x["processedAt"]) for x in captures).astimezone(ZONE).date().isoformat()
 
-def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
+def invoice_identity(doc):
+    return identities(" ".join(filter(None,[doc.get("client_first_name"),doc.get("client_last_name")])),
+        doc.get("client_company_name"),doc.get("client_street"),doc.get("client_post_code"),doc.get("client_city"))
+
+def order_identity(client):
+    a=client.get("billingAddress") or {}
+    return identities(" ".join(filter(None,[a.get("firstName"),a.get("lastName")])),
+        a.get("company")," ".join(filter(None,[a.get("address1"),a.get("address2")])),a.get("zip"),a.get("city"))
+
+def recipient_digest(client):
+    address=(client.get("email") or "").strip()
+    require(bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",address)),"missing_or_invalid_recipient")
+    return hashlib.sha256(address.casefold().encode("utf-8")).hexdigest()
+
+def verified_recipient(doc,client,bound_digest=None):
+    digest=recipient_digest(client)
+    stored=doc.get("client_email")
+    if stored:
+        require(isinstance(stored,str) and stored.strip().casefold()==client["email"].strip().casefold(),"recipient_not_verified")
+    else:
+        require(bound_digest is not None and digest==bound_digest,"recipient_binding_missing_or_changed")
+    if bound_digest is not None:
+        require(digest==bound_digest,"recipient_changed")
+    return client["email"].strip()
+
+def payment_confirmed(doc,day):
+    if doc.get("status")!="paid" or doc.get("paid_date")!=day:
+        return False
+    try:
+        g,p,left=(Decimal(str(doc.get(k))) for k in ("gross_price","paid_price","left_to_pay"))
+        return all(x.is_finite() for x in (g,p,left)) and g>=0 and p==g and left==0
+    except (InvalidOperation,ValueError,TypeError):
+        return False
+
+def possible_duplicate(api,row,oid,gross,client):
+    marker="PSIELAPKI Shopify "+oid+" "
+    if str(row.get("external_id") or "")==oid or str(row.get("notes") or "").startswith(marker):
+        return True
+    if row.get("gross_price")!=gross:
+        return False
+    detail=api.get("/invoices/"+verified_uuid(row["uuid"])+".json")
+    require(detail.get("uuid")==row["uuid"] and detail.get("gross_price")==gross,"duplicate_scan_document_changed")
+    if str(detail.get("external_id") or "")==oid or str(detail.get("notes") or "").startswith(marker):
+        return True
+    a,b=invoice_identity(detail),order_identity(client)
+    # Missing identity or a matching buyer remains ambiguous. Different names
+    # at the exact same address are also ambiguous (family/company aliases).
+    return not a or not b or bool({x[1:] for x in a}&{x[1:] for x in b})
+
+def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid,bound_digest=None):
     """Only newly created documents are emailed; never bulk-send history."""
     resource="invoices" if kind=="original" else "corrective_invoices"
     path="/"+resource+"/"+uid+".json"
@@ -131,11 +184,7 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
                 return "waiting_ksef"
             else:
                 raise Hold("unknown_ksef_status")
-        recipient=(client.get("email") or "").strip()
-        require(bool(recipient and "@" in recipient),"missing_recipient")
-        # Never change an existing client or guess the destination.
-        stored=doc.get("client_email")
-        require(isinstance(stored,str) and stored.casefold()==recipient.casefold(),"recipient_not_verified")
+        recipient=verified_recipient(doc,client,bound_digest)
         if effects.status(uid,"email")=="reserved":
             raise Hold("email_uncertain")
         effects.once(uid,"email",lambda:api.post("/"+resource+"/"+uid+"/deliver_via_email.json",
@@ -146,6 +195,7 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
         day=payment_date(oid,order)
         require(day>=(doc.get("invoice_date") or doc.get("issue_date") or "9999"),"payment_before_issue_review")
         if doc.get("paid_date")==day:
+            require(payment_confirmed(doc,day),"payment_balance_inconsistent")
             effects.mark(uid,"paid","confirmed")
         elif doc.get("paid_date"):
             raise Hold("different_existing_paid_date")
@@ -154,18 +204,19 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid):
             latest=api.get(path)
             if latest.get("paid_date")!=day:
                 return "waiting_paid"
+            require(payment_confirmed(latest,day),"payment_balance_inconsistent")
             effects.mark(uid,"paid","confirmed")
     return "complete"
 
-def fresh_order(oid,order):
-    current,_=read_order(oid)
-    require(current==order,"order_changed_before_write")
+def fresh_order(oid,order,client):
+    current,current_client=read_order(oid)
+    require(current==order and current_client==client,"order_changed_before_write")
 
 def post_original(api,journal,oid,order,client):
     body,target=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
     # Before issuing, require a valid email and use known original identity.
-    require(bool(client.get("email")),"missing_email")
-    fresh_order(oid,order)
+    target["recipient_digest"]=recipient_digest(client)
+    fresh_order(oid,order,client)
     op=journal.reserve(oid,-1,"original",target)
     marker="PSIELAPKI Shopify "+oid+" operation "+op
     body["invoice"]["notes"]=marker
@@ -176,16 +227,19 @@ def post_original(api,journal,oid,order,client):
     for field in ("client_tax_code","client_street","client_city","client_post_code"):
         expected=body["invoice"].get(field)
         require(str(actual.get(field) or "").strip()==str(expected or "").strip(),"original_client_"+field)
-    require(str(actual.get("client_email") or "").casefold()==str(client["email"]).casefold(),"original_email")
+    require(bool(invoice_identity(actual)&order_identity(client)),"original_buyer_identity")
+    verified_recipient(actual,client,target["recipient_digest"])
     verified=verify_original(actual,target,marker)
     journal.confirm(op,uid,verified)
     return 0,verified,actual
 
-def post_correction(api,journal,oid,revision,record,original,order):
+def post_correction(api,journal,oid,revision,record,original,order,client):
     body,target=correction_plan(record,original,order)
     if body is None:
         return None
-    fresh_order(oid,order)
+    require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
+    target["recipient_digest"]=recipient_digest(client)
+    fresh_order(oid,order,client)
     op=journal.reserve(oid,revision,"correction",target)
     marker="PSIELAPKI Shopify "+oid+" operation "+op
     body["corrective_invoice"]["notes"]=marker
@@ -202,7 +256,7 @@ def post_correction(api,journal,oid,revision,record,original,order):
     target=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
     verify_effective(api,correction_index(api),target)
     journal.confirm(op,uid,target)
-    return uid,doc
+    return uid,doc,target["recipient_digest"]
 
 def process_order(api,journal,effects,oid,order,client,records,links,cut,policy):
     state=journal.state(oid)
@@ -220,29 +274,31 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         gross=money(shop_amount(order["currentTotalPriceSet"]))
         for row in api.scan("/invoices.json",{"q[invoice_date_gteq]":day}):
             require(str(row.get("invoice_date",""))>=day,"invoice_filter_not_honored")
-            require(row.get("gross_price")!=gross and str(row.get("external_id") or "")!=oid and
-                not str(row.get("notes") or "").startswith("PSIELAPKI Shopify "+oid+" "),"possible_existing_invoice")
+            require(not possible_duplicate(api,row,oid,gross,client),"possible_existing_invoice")
         revision,record,original=post_original(api,journal,oid,order,client)
     else:
         revision,record=state
         original=verify_effective(api,correction_index(api),record)
     # Resume delivery of only our own documents before another write.
     with journal.tx() as db:
-        owned=db.execute("SELECT kind,remote_uuid FROM operations WHERE order_id=? AND status='verified' ORDER BY revision",(oid,)).fetchall()
-    for kind,uid in owned:
+        owned=db.execute("SELECT kind,remote_uuid,target FROM operations WHERE order_id=? AND status='verified' ORDER BY revision",(oid,)).fetchall()
+    for kind,uid,saved_target in owned:
+        bound_digest=json.loads(saved_target).get("recipient_digest")
         doc=original if kind=="original" else api.get("/corrective_invoices/"+uid+".json")
         if kind=="original" and record["indexed_correction_uuids"]:
             # Original payment belongs to a corrected chain; do not mark it fully paid.
             if effects.status(uid,"email") not in ("accepted","confirmed"):
                 raise Hold("original_delivery_before_correction_review")
             continue
-        result=deliver(api,effects,uid,kind,doc,client,order,policy,True,oid)
+        fresh_order(oid,order,client)
+        result=deliver(api,effects,uid,kind,doc,client,order,policy,True,oid,bound_digest)
         if result!="complete":
             return result
-    corr=post_correction(api,journal,oid,revision,record,original,order)
+    corr=post_correction(api,journal,oid,revision,record,original,order,client)
     if corr:
-        uid,doc=corr
-        return deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid)
+        uid,doc,bound_digest=corr
+        fresh_order(oid,order,client)
+        return deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,bound_digest)
     if not owned and not record["indexed_correction_uuids"]:
         return deliver(api,effects,record["invoice_uuid"],"original",original,client,order,policy,False,oid)
     return "complete"
@@ -352,6 +408,26 @@ def self_test():
             self.assertEqual(deliver(api,self.e,self.uid,"correction",doc,c,{},"business",True,"123"),"complete")
             api.get.assert_not_called()
             self.assertEqual(api.post.call_args.args[0],"/corrective_invoices/"+self.uid+"/deliver_via_email.json")
+        def test_missing_email_requires_binding(self):
+            c={"email":"test@example.invalid"}
+            self.assertEqual(verified_recipient({},c,recipient_digest(c)),c["email"])
+            with self.assertRaises(Hold):
+                verified_recipient({},c)
+            with self.assertRaises(Hold):
+                verified_recipient({},{"email":"changed@example.invalid"},recipient_digest(c))
+        def test_payment_balance_inconsistent(self):
+            d={"status":"paid","paid_date":"2026-12-08","gross_price":2460,"paid_price":0,"left_to_pay":2460}
+            self.assertFalse(payment_confirmed(d,"2026-12-08"))
+            d.update(paid_price=2460,left_to_pay=0)
+            self.assertTrue(payment_confirmed(d,"2026-12-08"))
+        def test_same_total_distinct_address(self):
+            api=Mock()
+            row={"uuid":self.uid,"gross_price":12300}
+            c={"billingAddress":{"firstName":"Test","lastName":"One","address1":"A 1","zip":"00-001","city":"Warszawa"}}
+            api.get.return_value=dict(row,client_company_name="Test Two",client_street="B 2",client_post_code="00-001",client_city="Warszawa")
+            self.assertFalse(possible_duplicate(api,row,"123",12300,c))
+            api.get.return_value["client_street"]="A 1"
+            self.assertTrue(possible_duplicate(api,row,"123",12300,c))
         def test_unknown_ksef_state_blocks(self):
             api=Mock()
             api.get.return_value={}
