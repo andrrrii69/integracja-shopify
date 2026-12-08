@@ -11,7 +11,7 @@ import sys
 import shopify_auth
 
 TOPICS = {"orders/cancelled", "orders/edited", "refunds/create", "orders/updated", "orders/paid"}
-FIELDS = ("name", "tax_symbol", "quantity", "unit_net_price", "unit", "flat_rate_tax_symbol")
+FIELDS = ("name", "tax_symbol", "quantity", "unit_net_price", "unit", "flat_rate_tax_symbol", "net_price", "tax_price", "gross_price")
 QUERY = """query CurrentOrder($id: ID!) {
  order(id: $id) {
  id cancelledAt displayFinancialStatus taxesIncluded
@@ -25,11 +25,11 @@ QUERY = """query CurrentOrder($id: ID!) {
  originalTotalSet { shopMoney { amount currencyCode } }
  discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
  discountedUnitPriceAfterAllDiscountsSet { shopMoney { amount currencyCode } }
- taxLines { rate }
+ taxLines { rate priceSet { shopMoney { amount currencyCode } } }
  } }
  shippingLines(first: 250) { pageInfo { hasNextPage } nodes {
  id title isRemoved currentDiscountedPriceSet { shopMoney { amount currencyCode } }
- taxLines { rate }
+ taxLines { rate priceSet { shopMoney { amount currencyCode } } }
  } }
  }
 }"""
@@ -91,6 +91,10 @@ def shop_amount(bag):
     return Decimal(item["amount"])
 
 def gross_cents(row):
+    if all(k in row for k in ("net_price","tax_price","gross_price")):
+        if row["net_price"] != row["unit_net_price"]*row["quantity"] or row["net_price"]+row["tax_price"] != row["gross_price"]:
+            raise ReviewRequired("Inconsistent explicit totals")
+        return row["gross_price"]
     rate = Decimal(row["tax_symbol"])/100 if row["tax_symbol"].isdigit() else Decimal(0)
     return int((Decimal(row["unit_net_price"])*row["quantity"]*(1+rate)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
@@ -113,64 +117,114 @@ def exact_product_amount(line):
     return shop_amount(line["originalTotalSet"]) - sum(
         (shop_amount(a["allocatedAmountSet"]) for a in line["discountAllocations"]), Decimal(0))
 
+def exact_service_rows(key, name, qty, gross, tax, rate, flat_rate, unit=None):
+    """Preserve Shopify gross AND VAT, and ensure net=quantity*unit_net.
+    If quantity pricing cannot represent the exact net, split into individual units.
+    The sandbox has verified explicit totals for quantity-one services only.
+    Grouped services are used only when their regular net calculation agrees."""
+    if type(qty) is not int or qty <= 0 or gross < 0 or not 0 <= tax <= gross:
+        raise ReviewRequired("Invalid quantity or line VAT")
+    net = gross-tax
+    if abs(Decimal(tax)-Decimal(net)*rate)>qty:
+        raise ReviewRequired("VAT differs from nominal rate beyond rounding")
+    def make(k,q,n,t,g):
+        row={"key":k,"name":name,"quantity":q,"unit_net_price":n//q,
+             "tax_symbol":str(int(rate*100)),"flat_rate_tax_symbol":flat_rate,
+             "net_price":n,"tax_price":t,"gross_price":g}
+        if unit:
+            row["unit"]=unit
+        gross_cents(row)
+        return row
+    if net%qty==0 and (qty==1 or int((Decimal(net)*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==tax):
+        return [make(key,qty,net,tax,gross)]
+    if qty>250:
+        raise ReviewRequired("Too many units for safe split")
+    # Distribute net and VAT in whole grosze; retain both original line totals.
+    n0,nr=divmod(net,qty)
+    t0,tr=divmod(tax,qty)
+    result=[]
+    for i in range(qty):
+        n=n0+int(i<nr)
+        t=t0+int(i<tr)
+        if abs(Decimal(t)-Decimal(n)*rate)>1:
+            raise ReviewRequired("Split VAT needs manual review")
+        result.append(make(key+":unit:"+str(i+1),1,n,t,n+t))
+    return result
+
 def current_rows(order, before, flat_rate, diagnostics=None):
-    """Use cumulative quantities from GraphQL, not independent refund deltas."""
-    old = index(before)
-    total = money(shop_amount(order["currentTotalPriceSet"]))
+    """Conservative diagnostic: preserve exact original tax and gross.
+    Refund/removed quantities require an independently verified refund allocation."""
+    old=index(before)
+    total=money(shop_amount(order["currentTotalPriceSet"]))
     if order["cancelledAt"]:
-        if total != 0:
+        if total!=0:
             raise ReviewRequired("Cancellation has nonzero current total; confirm settlement")
-        return [], total
-    rows = []
-    exact_total = Decimal(0)
-    line_rounding = []
-    for field, prefix, price_field in (
+        return [],total
+    if order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED"):
+        raise ReviewRequired("Refund allocation must be verified")
+    target_tax=money(shop_amount(order["currentTotalTaxSet"]))
+    rows=[]
+    source_total=0
+    source_tax=0
+    split_count=0
+    adjusted_count=0
+    for field,prefix,price_field in (
         ("lineItems","product","discountedUnitPriceAfterAllDiscountsSet"),
         ("shippingLines","shipping","currentDiscountedPriceSet")):
         if order[field]["pageInfo"]["hasNextPage"]:
             raise ReviewRequired("Order needs pagination")
         for line in order[field]["nodes"]:
-            qty = line["currentQuantity"] if prefix == "product" else int(not line["isRemoved"])
+            if prefix=="product":
+                if line["currentQuantity"]!=line["quantity"]:
+                    raise ReviewRequired("Changed product quantity: refund/edit allocation must be verified")
+                qty=line["currentQuantity"]
+            else:
+                if line["isRemoved"]:
+                    raise ReviewRequired("Removed shipping: allocation must be verified")
+                qty=1
             if not qty:
                 continue
             if line.get("isGiftCard"):
                 raise ReviewRequired("Gift card")
             if not line.get("id"):
                 raise ReviewRequired("Missing line identifier")
-            key = prefix + ":" + line["id"].rsplit("/",1)[-1]
-            line_amount = exact_product_amount(line) if prefix == "product" else shop_amount(line[price_field])
-            amount = line_amount / qty
-            if amount == 0:
+            key=prefix+":"+line["id"].rsplit("/",1)[-1]
+            amount=exact_product_amount(line) if prefix=="product" else shop_amount(line[price_field])
+            tax=money(sum((shop_amount(x["priceSet"]) for x in line["taxLines"]),Decimal(0)))
+            gross=money(amount)+(0 if order["taxesIncluded"] else tax)
+            if gross==0 and tax==0:
                 continue
-            if amount < 0:
-                raise ReviewRequired("Negative line price")
-            rate = sum((Decimal(str(x["rate"])) for x in line["taxLines"]), Decimal(0))
-            if rate not in (Decimal("0.23"), Decimal("0.08"), Decimal("0.05")):
+            rate=sum((Decimal(str(x["rate"])) for x in line["taxLines"]),Decimal(0))
+            if rate not in (Decimal("0.23"),Decimal("0.08"),Decimal("0.05")):
                 raise ReviewRequired("Unverified VAT rate")
-            net = money(amount/(1+rate) if order["taxesIncluded"] else amount)
-            symbol = str(int(rate*100))
-            row = {"key":key, "name":line["title"] if prefix=="product" else "Wysyłka - "+line["title"],
-                   "quantity":qty, "unit_net_price":net, "tax_symbol":symbol,
-                   "flat_rate_tax_symbol":flat_rate}
-            if key in old and old[key].get("unit"):
-                row["unit"] = old[key]["unit"]
-            expected_gross = money(line_amount if order["taxesIncluded"] else line_amount*(1+rate))
-            exact_total += Decimal(expected_gross)
-            line_rounding.append(gross_cents(row)-expected_gross)
-            rows.append(row)
-    represented_total = sum(gross_cents(r) for r in rows)
+            name=line["title"] if prefix=="product" else "Wysyłka - "+line["title"]
+            pieces=exact_service_rows(key,name,qty,gross,tax,rate,flat_rate,old.get(key,{}).get("unit"))
+            if len(pieces)>1:
+                split_count+=1
+            if any(int((Decimal(r["net_price"])*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))!=r["tax_price"] for r in pieces):
+                adjusted_count+=1
+            rows.extend(pieces)
+            source_total+=gross
+            source_tax+=tax
+    represented_total=sum(gross_cents(r) for r in rows)
+    represented_tax=sum(r["tax_price"] for r in rows)
     if diagnostics is not None:
-        diagnostics.update({
-            "source_delta": int(exact_total)-total,
-            "net_rounding_delta": represented_total-int(exact_total),
-            "line_rounding_count":sum(d != 0 for d in line_rounding),
-            "largest_line_rounding":max(map(abs,line_rounding),default=0),
-        })
-    if int(exact_total) != total:
+        diagnostics.update({"source_delta":source_total-total,"tax_delta":source_tax-target_tax,
+                            "represented_delta":represented_total-total,"split_lines":split_count,
+                            "explicit_rounding_lines":adjusted_count})
+    if source_total!=total or represented_total!=total:
         raise ReviewRequired("Shopify line allocations do not reconcile to order total")
-    if represented_total != total or any(line_rounding):
-        raise ReviewRequired("Net unit price rounding differs from exact line gross")
-    return rows, total
+    if source_tax!=target_tax or represented_tax!=target_tax:
+        raise ReviewRequired("Shopify line VAT does not reconcile to order VAT")
+    return rows,total
+
+def zero_service(row):
+    result=dict(row,quantity=0)
+    for k in ("net_price","tax_price","gross_price"):
+        if k in result:
+            result[k]=0
+    return result
+
 
 def plan(original, before, after):
     """A proposal based on the verified effective invoice state, not an API write."""
@@ -182,9 +236,9 @@ def plan(original, before, after):
     for key in sorted(b.keys() | a.keys()):
         old, new = b.get(key), a.get(key)
         if old is None:
-            old = dict(new, quantity=0)
+            old = zero_service(new)
         if new is None:
-            new = dict(old, quantity=0)
+            new = zero_service(old)
         if old == new:
             continue
         group = str(len(services)//2 + 1)
@@ -220,6 +274,8 @@ def check_shopify_order_values():
     counts = {"matched":0, "review":0, "cancelled":0, "refunded":0}
     reasons = {}
     breakdown = {}
+    splits = 0
+    adjustments = 0
     for oid in ids:
         order = fetch_order(oid)
         if order.get("cancelledAt"):
@@ -230,12 +286,14 @@ def check_shopify_order_values():
         try:
             current_rows(order, [], os.getenv("INFAKT_FLAT_RATE_TAX_SYMBOL","5.5"), diagnostic)
             counts["matched"] += 1
+            splits += diagnostic.get("split_lines",0)
+            adjustments += diagnostic.get("explicit_rounding_lines",0)
         except ReviewRequired as exc:
             counts["review"] += 1
             reason = str(exc)
             reasons[reason] = reasons.get(reason, 0) + 1
             if diagnostic:
-                signature = tuple(diagnostic[k] for k in ("source_delta","net_rounding_delta","line_rounding_count","largest_line_rounding"))
+                signature = tuple(diagnostic[k] for k in ("source_delta","tax_delta","represented_delta","split_lines","explicit_rounding_lines"))
                 breakdown[signature] = breakdown.get(signature,0)+1
     print("SHOPIFY DETAIL QUERY OK; orders checked:",len(ids),flush=True)
     print("SHOPIFY TOTALS MATCHED:",counts["matched"],flush=True)
@@ -244,8 +302,11 @@ def check_shopify_order_values():
     print("SHOPIFY SAMPLE REFUNDED:",counts["refunded"],flush=True)
     for reason,count in sorted(reasons.items()):
         print("REVIEW REASON:",reason,"COUNT:",count,flush=True)
-    for (source, rounding, affected, largest), count in sorted(breakdown.items()):
-        print("DELTA GROsze: source=",source,"net_rounding=",rounding,"affected_lines=",affected,"max_line_delta=",largest,"orders=",count,flush=True)
+    print("EXACT V3 SPLIT LINES:",splits,flush=True)
+    print("EXACT V3 EXPLICIT ROUNDING LINES:",adjustments,flush=True)
+    for (source, tax, represented, split, adjusted), count in sorted(breakdown.items()):
+        print("EXACT V3 DELTA GROSZE: source=",source,"tax=",tax,"represented=",represented,
+              "split_lines=",split,"explicit_rounding_lines=",adjusted,"orders=",count,flush=True)
     print("READ ONLY; NO DOCUMENTS OR SHOPIFY CHANGES",flush=True)
 
 
