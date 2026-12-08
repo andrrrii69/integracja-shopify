@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 import requests
 from collections import Counter
@@ -42,9 +43,11 @@ def run(resume):
         db.execute("CREATE TABLE operations (name TEXT PRIMARY KEY,status TEXT NOT NULL,uuid TEXT)")
         db.commit()
     else:
-        require(db.execute("SELECT name,status,uuid FROM operations").fetchall()==[
-            ("create","verified","e5ee2452-ff6e-4f0d-b1b1-fcfaaba7eb77")],
-            "Unexpected journal history; no writes permitted")
+        history={name:(status,uid) for name,status,uid in db.execute("SELECT name,status,uuid FROM operations")}
+        require(history.get("create")==("verified","e5ee2452-ff6e-4f0d-b1b1-fcfaaba7eb77") and
+                set(history)<= {"create","paid"} and
+                ("paid" not in history or history["paid"][0] in ("accepted","verified")),
+                "Unexpected journal history; no writes permitted")
     session=requests.Session()
     session.headers.update({"X-inFakt-ApiKey":os.environ["INFAKT_API_KEY"],"Accept":"application/json"})
     def get(path):
@@ -108,16 +111,36 @@ def run(resume):
     print("TRANSPORT ORIGINAL VERIFIED; FLAT RATE:",flat,flush=True)
     checked_inbox(doc)
     print("TRANSPORT EXPLICIT OPERATOR RECIPIENT; SYNTHETIC DOCUMENT ONLY",flush=True)
-    require(not doc.get("paid_date") and str(doc.get("paid_price") or 0) in ("0","0.0"),"Original already paid; inspect before proceeding")
-    post("paid","/async/invoices/"+uid+"/paid.json",{"paid_date":today})
+    already_requested=resume and "paid" in history
+    payment_day="2026-12-08" if already_requested else today
+    if already_requested:
+        print("TRANSPORT REUSING PAYMENT REQUEST; NO REPEATED POST",flush=True)
+    else:
+        require(not doc.get("paid_date") and doc.get("status")!="paid" and str(doc.get("paid_price") or 0) in ("0","0.0"),"Original already paid; inspect before proceeding")
+        post("paid","/async/invoices/"+uid+"/paid.json",{"paid_date":payment_day})
+    def numeric(v):
+        if v is None or isinstance(v,bool):
+            return None
+        try:
+            n=Decimal(str(v))
+            return n if n.is_finite() else None
+        except (InvalidOperation,ValueError):
+            return None
     for i in range(12):
         doc=get(path)
-        if doc.get("paid_date")==today and doc.get("status")=="paid" and str(doc.get("paid_price"))=="2460":
+        # Raw v3 amounts are in grosze. left_to_pay is the documented
+        # balance field; paid_price is not present in every response.
+        balance=numeric(doc.get("left_to_pay"))
+        paid=numeric(doc.get("paid_price"))
+        date_ok=doc.get("paid_date")==payment_day
+        balance_ok=(balance==0 if balance is not None else paid==2460)
+        if date_ok and doc.get("status")=="paid" and balance_ok:
             mark("paid")
             print("TRANSPORT PAID VERIFIED",flush=True)
             break
         time.sleep(2)
     else:
+        print("TRANSPORT PAYMENT READBACK:",{k:doc.get(k) for k in ("status","paid_date","paid_price","gross_price","left_to_pay")},flush=True)
         raise RuntimeError("Payment not verified; no repeated POST")
     email={"print_type":"original","locale":"pl","recipient":recipient,"send_copy":False}
     checked_inbox(doc)
