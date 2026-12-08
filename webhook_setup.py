@@ -9,7 +9,7 @@ import requests
 import shopify_auth
 
 BASE="https://integracja-shopify-test.onrender.com/webhook/"
-TOPICS={"ORDERS_CANCELLED":"orders/cancelled","ORDERS_EDITED":"orders/edited",
+TOPICS={"ORDERS_CREATE":"orders/create","ORDERS_CANCELLED":"orders/cancelled","ORDERS_EDITED":"orders/edited",
         "REFUNDS_CREATE":"refunds/create","ORDERS_UPDATED":"orders/updated","ORDERS_PAID":"orders/paid"}
 LIST="""query PreviewSubscriptions($cursor:String) {
  webhookSubscriptions(first:100,after:$cursor) {
@@ -53,8 +53,6 @@ def classify(rows):
             require(r["uri"]==BASE+path and not r["filter"] and not r["includeFields"]
                     and r["format"]=="JSON","Existing different subscription for "+topic+"; no changes made")
             existing[topic]=r["id"]
-    require(not any(r["topic"]=="ORDERS_CREATE" for r in rows),
-            "This app already subscribes to ORDERS_CREATE; inspect before proceeding")
     return existing
 
 def create(topic):
