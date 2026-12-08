@@ -7,6 +7,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import requests
+import sys
+import shopify_auth
 
 TOPICS = {"orders/cancelled", "orders/edited", "refunds/create", "orders/updated", "orders/paid"}
 FIELDS = ("name", "tax_symbol", "quantity", "unit_net_price", "unit", "flat_rate_tax_symbol")
@@ -155,29 +157,60 @@ def plan(original, before, after):
             new = dict(old, quantity=0)
         if old == new:
             continue
-        group = len(services)//2 + 1
+        group = str(len(services)//2 + 1)
         services.extend([dict(old, group=group, correction=False), dict(new, group=group, correction=True)])
     if not services:
         return None
     return {"corrective_invoice": {
-        "corrected_invoice_uuid":original["uuid"], "corrected_invoice_number":original["number"],
-        "corrected_invoice_date":original["invoice_date"],
+        "corrected_invoice_number":original["number"],
         "invoice_date":datetime.now(ZoneInfo("Europe/Warsaw")).date().isoformat(),
-        "client_id":original["client_id"], "correction_reason":"other", "services":services
+        "client_id":original["client_id"], "correction_reason":"other",
+        "currency":original.get("currency","PLN"), "payment_method":"payu",
+        "sale_date":original.get("sale_date") or original["invoice_date"], "services":services
     }}
 
 def fetch_order(order_id):
-    shop = os.environ["SHOPIFY_SHOP_DOMAIN"]
-    if not re.fullmatch(r"[a-z0-9-]+\.myshopify\.com", shop):
-        raise ReviewRequired("Invalid myshopify domain")
-    response = requests.post(f"https://{shop}/admin/api/2026-10/graphql.json",
-        headers={"X-Shopify-Access-Token":os.environ["SHOPIFY_ADMIN_ACCESS_TOKEN"]},
-        json={"query":QUERY, "variables":{"id":"gid://shopify/Order/"+order_id}}, timeout=20)
-    response.raise_for_status()
-    data = response.json()
-    if data.get("errors") or not (data.get("data") or {}).get("order"):
-        raise ReviewRequired("Shopify order unavailable or GraphQL error")
-    return data["data"]["order"]
+    if not re.fullmatch(r"[0-9]+", str(order_id)):
+        raise ReviewRequired("Invalid order ID")
+    data = shopify_auth.graphql(QUERY, {"id":"gid://shopify/Order/"+str(order_id)})
+    if not data.get("order"):
+        raise ReviewRequired("Shopify order unavailable")
+    return data["order"]
+
+def check_shopify_order_values():
+    """Read-only sample check; no customer details, IDs, documents or writes."""
+    data = shopify_auth.graphql("""query RecentOrders {
+        orders(first: 20, sortKey: CREATED_AT, reverse: true) {
+            nodes { id }
+        }
+    }""")
+    ids = [row["id"].rsplit("/",1)[-1] for row in data["orders"]["nodes"]]
+    if not ids:
+        raise ReviewRequired("No orders available for check")
+    counts = {"matched":0, "review":0, "cancelled":0, "refunded":0}
+    reasons = {}
+    for oid in ids:
+        order = fetch_order(oid)
+        if order.get("cancelledAt"):
+            counts["cancelled"] += 1
+        if order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED"):
+            counts["refunded"] += 1
+        try:
+            current_rows(order, [], os.getenv("INFAKT_FLAT_RATE_TAX_SYMBOL","5.5"))
+            counts["matched"] += 1
+        except ReviewRequired as exc:
+            counts["review"] += 1
+            reason = str(exc)
+            reasons[reason] = reasons.get(reason, 0) + 1
+    print("SHOPIFY DETAIL QUERY OK; orders checked:",len(ids),flush=True)
+    print("SHOPIFY TOTALS MATCHED:",counts["matched"],flush=True)
+    print("SHOPIFY TOTALS REVIEW:",counts["review"],flush=True)
+    print("SHOPIFY SAMPLE CANCELLED:",counts["cancelled"],flush=True)
+    print("SHOPIFY SAMPLE REFUNDED:",counts["refunded"],flush=True)
+    for reason,count in sorted(reasons.items()):
+        print("REVIEW REASON:",reason,"COUNT:",count,flush=True)
+    print("READ ONLY; NO DOCUMENTS OR SHOPIFY CHANGES",flush=True)
+
 
 def process_one():
     """Preview worker. Never updates effective invoice state and never POSTs to inFakt.
@@ -232,6 +265,9 @@ def process_one():
         return True
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-shopify"]:
+        check_shopify_order_values()
+        sys.exit(0)
     if mode() != "preview":
         raise SystemExit("Set CORRECTIONS_MODE=preview")
     while process_one():
