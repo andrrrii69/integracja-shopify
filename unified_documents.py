@@ -84,13 +84,13 @@ def original_plan(order,client,series="A"):
     require(day<=issue,"future_sale_date")
     payload={"invoice":{
         "kind":"vat","sale_type":"merchandise","series":series,"status":"issued",
-        "sell_date":day,"issue_date":issue,"payment_due_date":day,
+        "sale_date":day,"invoice_date":issue,"payment_date":day,
         "payment_method":"payu","currency":"PLN","external_id":order["id"].rsplit("/",1)[-1],
         "client_first_name":a.get("firstName") or "","client_last_name":a.get("lastName") or "",
         "client_company_name":company or name,"client_street":" ".join(filter(None,[a.get("address1"),a.get("address2")])),
         "client_city":a["city"],"client_post_code":a["zip"],"client_country":"PL",
         "client_business_activity_kind":"other_business" if nip else "private_person",
-        "services":[{k:v for k,v in r.items() if k!="key"} for r in rows]}}
+        "services":[{k:v for k,v in r.items() if k!="key"} for r in rows]},"send_to_ksef":False}
     if nip:
         payload["invoice"]["client_tax_code"]=nip
     if paid:
@@ -125,6 +125,7 @@ def correction_plan(record,original,order):
     require(all(r.get("flat_rate_tax_symbol")=="5.5" for r in after),"flat_rate")
     payload=plan(original,record["invoice_rows"],after)
     require(bool(payload),"empty_correction")
+    payload["send_to_ksef"]=False
     return payload,dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,shopify_updated_at=order["updatedAt"])
 
 def verify_original(doc,expected,marker,require_flat_rate=True):
@@ -260,6 +261,9 @@ def self_test():
         def test_amount(self):
             self.assertEqual(total(self.r["invoice_rows"]),(12300,10000,2300))
             self.assertEqual(self.p["invoice"]["paid_price"],12300)
+            self.assertEqual(self.p["invoice"]["sale_date"],"2026-12-08")
+            self.assertEqual(self.p["invoice"]["payment_date"],"2026-12-08")
+            self.assertFalse(self.p["send_to_ksef"])
         def test_changed_order(self):
             self.c["updatedAt"]="2026-12-08T10:01:00Z"
             with self.assertRaises(NeedsReview):
