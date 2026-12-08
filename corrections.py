@@ -16,8 +16,14 @@ QUERY = """query CurrentOrder($id: ID!) {
  order(id: $id) {
  id cancelledAt displayFinancialStatus taxesIncluded
  currentTotalPriceSet { shopMoney { amount currencyCode } }
+ currentSubtotalPriceSet { shopMoney { amount currencyCode } }
+ currentShippingPriceSet { shopMoney { amount currencyCode } }
+ currentTotalTaxSet { shopMoney { amount currencyCode } }
+ currentTotalDiscountsSet { shopMoney { amount currencyCode } }
  lineItems(first: 250) { pageInfo { hasNextPage } nodes {
- id title currentQuantity isGiftCard taxable
+ id title quantity currentQuantity isGiftCard taxable
+ originalTotalSet { shopMoney { amount currencyCode } }
+ discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } }
  discountedUnitPriceAfterAllDiscountsSet { shopMoney { amount currencyCode } }
  taxLines { rate }
  } }
@@ -99,7 +105,15 @@ def index(rows):
             raise ReviewRequired("Invalid service quantity/price")
     return result
 
-def current_rows(order, before, flat_rate):
+def exact_product_amount(line):
+    """Exact total after allocations only if all original units are still present.
+    Allocations also include removed/refunded units, so never prorate silently."""
+    if line["currentQuantity"] != line["quantity"]:
+        raise ReviewRequired("Changed product quantity: refund/edit allocation must be verified")
+    return shop_amount(line["originalTotalSet"]) - sum(
+        (shop_amount(a["allocatedAmountSet"]) for a in line["discountAllocations"]), Decimal(0))
+
+def current_rows(order, before, flat_rate, diagnostics=None):
     """Use cumulative quantities from GraphQL, not independent refund deltas."""
     old = index(before)
     total = money(shop_amount(order["currentTotalPriceSet"]))
@@ -108,6 +122,8 @@ def current_rows(order, before, flat_rate):
             raise ReviewRequired("Cancellation has nonzero current total; confirm settlement")
         return [], total
     rows = []
+    exact_total = Decimal(0)
+    line_rounding = []
     for field, prefix, price_field in (
         ("lineItems","product","discountedUnitPriceAfterAllDiscountsSet"),
         ("shippingLines","shipping","currentDiscountedPriceSet")):
@@ -122,7 +138,8 @@ def current_rows(order, before, flat_rate):
             if not line.get("id"):
                 raise ReviewRequired("Missing line identifier")
             key = prefix + ":" + line["id"].rsplit("/",1)[-1]
-            amount = shop_amount(line[price_field])
+            line_amount = exact_product_amount(line) if prefix == "product" else shop_amount(line[price_field])
+            amount = line_amount / qty
             if amount == 0:
                 continue
             if amount < 0:
@@ -137,9 +154,22 @@ def current_rows(order, before, flat_rate):
                    "flat_rate_tax_symbol":flat_rate}
             if key in old and old[key].get("unit"):
                 row["unit"] = old[key]["unit"]
+            expected_gross = money(line_amount if order["taxesIncluded"] else line_amount*(1+rate))
+            exact_total += Decimal(expected_gross)
+            line_rounding.append(gross_cents(row)-expected_gross)
             rows.append(row)
-    if sum(gross_cents(r) for r in rows) != total:
-        raise ReviewRequired("Calculated total differs from Shopify: discounts, refund allocation or rounding need review")
+    represented_total = sum(gross_cents(r) for r in rows)
+    if diagnostics is not None:
+        diagnostics.update({
+            "source_delta": int(exact_total)-total,
+            "net_rounding_delta": represented_total-int(exact_total),
+            "line_rounding_count":sum(d != 0 for d in line_rounding),
+            "largest_line_rounding":max(map(abs,line_rounding),default=0),
+        })
+    if int(exact_total) != total:
+        raise ReviewRequired("Shopify line allocations do not reconcile to order total")
+    if represented_total != total or any(line_rounding):
+        raise ReviewRequired("Net unit price rounding differs from exact line gross")
     return rows, total
 
 def plan(original, before, after):
@@ -189,19 +219,24 @@ def check_shopify_order_values():
         raise ReviewRequired("No orders available for check")
     counts = {"matched":0, "review":0, "cancelled":0, "refunded":0}
     reasons = {}
+    breakdown = {}
     for oid in ids:
         order = fetch_order(oid)
         if order.get("cancelledAt"):
             counts["cancelled"] += 1
         if order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED"):
             counts["refunded"] += 1
+        diagnostic = {}
         try:
-            current_rows(order, [], os.getenv("INFAKT_FLAT_RATE_TAX_SYMBOL","5.5"))
+            current_rows(order, [], os.getenv("INFAKT_FLAT_RATE_TAX_SYMBOL","5.5"), diagnostic)
             counts["matched"] += 1
         except ReviewRequired as exc:
             counts["review"] += 1
             reason = str(exc)
             reasons[reason] = reasons.get(reason, 0) + 1
+            if diagnostic:
+                signature = tuple(diagnostic[k] for k in ("source_delta","net_rounding_delta","line_rounding_count","largest_line_rounding"))
+                breakdown[signature] = breakdown.get(signature,0)+1
     print("SHOPIFY DETAIL QUERY OK; orders checked:",len(ids),flush=True)
     print("SHOPIFY TOTALS MATCHED:",counts["matched"],flush=True)
     print("SHOPIFY TOTALS REVIEW:",counts["review"],flush=True)
@@ -209,6 +244,8 @@ def check_shopify_order_values():
     print("SHOPIFY SAMPLE REFUNDED:",counts["refunded"],flush=True)
     for reason,count in sorted(reasons.items()):
         print("REVIEW REASON:",reason,"COUNT:",count,flush=True)
+    for (source, rounding, affected, largest), count in sorted(breakdown.items()):
+        print("DELTA GROsze: source=",source,"net_rounding=",rounding,"affected_lines=",affected,"max_line_delta=",largest,"orders=",count,flush=True)
     print("READ ONLY; NO DOCUMENTS OR SHOPIFY CHANGES",flush=True)
 
 
