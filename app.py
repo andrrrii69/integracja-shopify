@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from flask import Flask, abort, request
+import corrections
 
 app = Flask(__name__)
 
@@ -795,6 +796,26 @@ def orders_create() -> Tuple[str, int]:
     if invoice_uuid:
         mark_processed(event_id, order_id, invoice_uuid)
 
+    return '', 200
+
+
+@app.route('/webhook/orders/cancelled', methods=['POST'])
+@app.route('/webhook/orders/edited', methods=['POST'])
+@app.route('/webhook/orders/updated', methods=['POST'])
+@app.route('/webhook/orders/paid', methods=['POST'])
+@app.route('/webhook/refunds/create', methods=['POST'])
+def correction_webhook():
+    if not verify_shopify_webhook(request.get_data(), request.headers.get('X-Shopify-Hmac-Sha256', '')):
+        abort(401)
+    if corrections.mode() != 'preview':
+        return 'Corrections disabled', 503
+    topic = request.path.removeprefix('/webhook/')
+    if request.headers.get('X-Shopify-Topic') != topic:
+        abort(400)
+    try:
+        corrections.enqueue(topic, request.headers.get('X-Shopify-Event-Id', ''), request.get_json())
+    except corrections.ReviewRequired:
+        return 'Invalid event', 400
     return '', 200
 
 
