@@ -133,7 +133,11 @@ def verify_original(doc,expected,marker,require_flat_rate=True):
     rows=expected["invoice_rows"]
     if not require_flat_rate:
         rows=[{k:v for k,v in r.items() if k!="flat_rate_tax_symbol"} for r in rows]
-    require(Counter(map(signature,actual))==Counter(map(signature,rows)) and total(actual)==amounts(doc),"original_readback_mismatch")
+    try:
+        declared=amounts(doc)
+    except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        raise NeedsReview("original_readback_invalid_totals") from exc
+    require(Counter(map(signature,actual))==Counter(map(signature,rows)) and total(actual)==declared,"original_readback_mismatch")
     return dict(expected,invoice_uuid=verified_uuid(doc["uuid"]),invoice_number=doc["number"])
 
 class Journal:
@@ -291,6 +295,15 @@ def self_test():
                 cid=str(uuid.uuid4())
                 j.confirm(op2,cid,dict(target,indexed_correction_uuids=[cid]))
                 self.assertEqual(j.state("123")[0],1)
+        def test_readback_success(self):
+            doc={"uuid":str(uuid.uuid4()),"number":"1/TEST","client_id":42,"currency":"PLN",
+                 "notes":"marker","services":self.r["invoice_rows"],"gross_price":12300,"net_price":10000,"tax_price":2300}
+            self.assertEqual(verify_original(doc,self.r,"marker")["invoice_uuid"],doc["uuid"])
+        def test_readback_consistent_but_wrong_total(self):
+            doc={"uuid":str(uuid.uuid4()),"number":"1/TEST","client_id":42,"currency":"PLN",
+                 "notes":"marker","services":self.r["invoice_rows"],"gross_price":12301,"net_price":10001,"tax_price":2300}
+            with self.assertRaisesRegex(NeedsReview,"original_readback_mismatch"):
+                verify_original(doc,self.r,"marker")
         def test_readback_mismatch(self):
             doc={"uuid":str(uuid.uuid4()),"number":"1/TEST","client_id":42,"currency":"PLN",
                  "notes":"marker","services":self.r["invoice_rows"],"gross_price":12301,"net_price":10000,"tax_price":2300}
