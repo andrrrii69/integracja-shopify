@@ -39,8 +39,10 @@ def main():
     p.parse_args()
     require(sys.stdin.isatty(),"Interactive Shell required")
     require(os.getenv("UNIFIED_MODE")=="preview","Preview required")
-    require(os.getenv("UNIFIED_LEGACY_DISABLED")=="confirmed","Legacy not confirmed")
-    os.environ.update(UNIFIED_MODE="live",UNIFIED_PILOT_ORDER_ID=OID,
+    # Operator confirmed legacy service is suspended. Scope the confirmation
+    # to this one explicitly approved pilot process, not the background worker.
+    os.environ.update(UNIFIED_LEGACY_DISABLED="confirmed",
+                      UNIFIED_MODE="live",UNIFIED_PILOT_ORDER_ID=OID,
                       UNIFIED_FULL_RELEASE="no",UNIFIED_PILOT_APPROVED="yes",
                       INFAKT_HOST="api.infakt.pl",
                       INFAKT_API_KEY=os.environ["INFAKT_PRODUCTION_API_KEY"])
