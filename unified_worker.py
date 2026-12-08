@@ -46,10 +46,38 @@ def live_config():
     require(bool(os.getenv("INFAKT_API_KEY")),"production_key_required")
     return cut
 
+KSEF_NOT_REQUESTED="Dla wybranego dokumentu nie zlecono wysyłki do KSeF."
+def explicit_ksef_not_requested(value):
+    # Recognize the precise inFakt message, never arbitrary HTTP 422.
+    if isinstance(value,str):
+        return value.strip()==KSEF_NOT_REQUESTED
+    if isinstance(value,list):
+        return len(value)==1 and explicit_ksef_not_requested(value[0])
+    if isinstance(value,dict):
+        fields=[v for k,v in value.items() if k in ("error","errors","message","messages","base","detail","status_description")]
+        return len(fields)==1 and explicit_ksef_not_requested(fields[0])
+    return False
+
+def decode_ksef_response(response):
+    if response.status_code==200:
+        return response.json()
+    if response.status_code==422:
+        try:
+            body=response.json()
+        except ValueError:
+            body=response.text
+        require(explicit_ksef_not_requested(body),"ksef_422_unrecognized")
+        return {"status":"not_sent"}
+    raise RuntimeError("KSeF GET HTTP "+str(response.status_code))
+
 class API(ReadAPI):
     def __init__(self):
         live_config()
         super().__init__(os.environ["INFAKT_API_KEY"])
+    def get(self,path,params=None):
+        if path.startswith("/ksef2/documents/") and path.endswith("/status.json"):
+            return decode_ksef_response(self.session.get(BASE+path,params=params,timeout=25,allow_redirects=False))
+        return super().get(path,params)
     def post(self,path,body):
         live_config()
         # Explicit allowlist. No retries on any write, even on timeouts.
@@ -178,7 +206,7 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid,bound_digest=
                 require("status" in status and "ksef_data" in doc and not doc["ksef_data"],"ksef_unsent_not_verified")
                 if effects.status(uid,"ksef")=="reserved":
                     raise Hold("ksef_uncertain")
-                if effects.status(uid,"ksef")=="confirmed":
+                if effects.status(uid,"ksef") in ("confirmed","accepted"):
                     raise Hold("ksef_status_changed")
                 effects.once(uid,"ksef",lambda:api.post("/ksef2/documents/"+uid+"/send.json",{}))
                 return "waiting_ksef"
@@ -428,6 +456,23 @@ def self_test():
             self.assertFalse(possible_duplicate(api,row,"123",12300,c))
             api.get.return_value["client_street"]="A 1"
             self.assertTrue(possible_duplicate(api,row,"123",12300,c))
+        def test_known_ksef_422(self):
+            response=Mock(status_code=422)
+            response.json.return_value={"errors":[KSEF_NOT_REQUESTED]}
+            self.assertEqual(decode_ksef_response(response),{"status":"not_sent"})
+            response.json.return_value={"errors":["integration inactive"]}
+            with self.assertRaisesRegex(Hold,"ksef_422_unrecognized"):
+                decode_ksef_response(response)
+        def test_ksef_accepted_then_missing_blocks(self):
+            api=Mock()
+            doc={"uuid":self.uid,"client_tax_code":"1234563218","ksef_data":None}
+            c={"email":"test@example.invalid","billingAddress":{"company":"TEST"}}
+            order={"displayFinancialStatus":"PENDING"}
+            self.e.mark(self.uid,"ksef","accepted")
+            api.get.return_value={"status":"not_sent"}
+            with self.assertRaisesRegex(Hold,"ksef_status_changed"):
+                deliver(api,self.e,self.uid,"original",doc,c,order,"business",True,"123")
+            api.post.assert_not_called()
         def test_unknown_ksef_state_blocks(self):
             api=Mock()
             api.get.return_value={}
