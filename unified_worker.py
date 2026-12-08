@@ -21,7 +21,8 @@ from historical_baselines import NeedsReview, signature, replay_one
 from historical_balances_check import amounts
 from invoice_ledger import LedgerConflict, verified_uuid
 from unified_documents import Journal, read_order, original_plan, correction_plan, verify_original, total, dt, ZONE
-from fiscal_guard import ReadAPI, correction_index, verify_effective, FiscalReview
+from fiscal_guard import ReadAPI, correction_index, verify_effective, FiscalReview, history_for, STATUSES
+from historical_corrections_check import number
 from staged_registry import load
 
 ROOT=Path("/var/data")
@@ -275,6 +276,26 @@ def post_original(api,journal,oid,order,client):
     journal.confirm(op,uid,verified)
     return 0,verified,actual
 
+def pending_correction(journal,oid):
+    with journal.tx() as db:
+        return db.execute("SELECT id,revision,kind,target,remote_uuid FROM operations WHERE order_id=? AND status='reserved'",(oid,)).fetchone()
+
+def bind_correction(journal,op,uid):
+    uid=verified_uuid(uid)
+    with journal.tx() as db:
+        require(db.execute("UPDATE operations SET remote_uuid=? WHERE id=? AND kind='correction' AND status='reserved' AND remote_uuid IS NULL",(uid,op)).rowcount==1,"correction_binding_conflict")
+
+def verify_correction_readback(doc,uid,marker,record,target,original):
+    require(str(doc.get("client_tax_code") or "").strip()==str(original.get("client_tax_code") or "").strip(),"correction_buyer_tax_mismatch")
+    require(doc.get("uuid")==uid and doc.get("notes")==marker and bool(doc.get("number")) and
+            doc.get("corrected_invoice_number")==original["number"] and
+            doc.get("client_id")==original["client_id"] and doc.get("currency")=="PLN" and
+            doc.get("status") in STATUSES|{"draft"},"correction_identity_or_status")
+    require(all(str(r.get("flat_rate_tax_symbol"))=="5.5" for r in doc["services"]),"correction_flat_rate")
+    require(Counter(map(signature,replay_one(record["invoice_rows"],doc)))==
+            Counter(map(signature,target["invoice_rows"])),"correction_readback")
+    require(amounts(doc)==tuple(a-b for a,b in zip(total(target["invoice_rows"]),total(record["invoice_rows"]))),"correction_amount")
+
 def post_correction(api,journal,oid,revision,record,original,order,client):
     body,target=correction_plan(record,original,order)
     if body is None:
@@ -287,23 +308,76 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
     body["corrective_invoice"]["notes"]=marker
     result=api.post("/corrective_invoices.json",body)
     uid=verified_uuid(result["uuid"])
+    # Persist the returned ID BEFORE any further remote reads or delivery.
+    # An unbound reservation remains blocked if the POST outcome is unknown.
+    bind_correction(journal,op,uid)
     doc=api.get("/corrective_invoices/"+uid+".json")
-    require(str(doc.get("client_tax_code") or "").strip()==str(original.get("client_tax_code") or "").strip(),"correction_buyer_tax_mismatch")
-    require(doc.get("uuid")==uid and doc.get("notes")==marker and
-            doc.get("corrected_invoice_number")==original["number"] and
-            doc.get("client_id")==original["client_id"] and doc.get("currency")=="PLN","correction_identity")
-    require(Counter(map(signature,replay_one(record["invoice_rows"],doc)))==
-            Counter(map(signature,target["invoice_rows"])),"correction_readback")
-    require(amounts(doc)==tuple(a-b for a,b in zip(total(target["invoice_rows"]),total(record["invoice_rows"]))),"correction_amount")
-    target=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
-    verify_effective(api,correction_index(api),target)
-    journal.confirm(op,uid,target)
+    verify_correction_readback(doc,uid,marker,record,target,original)
     return uid,doc,target["recipient_digest"]
+
+def resume_correction(api,journal,effects,oid,order,client,policy,pending):
+    op,rev,kind,raw,uid=pending
+    require(kind=="correction" and bool(uid),"uncertain_document_operation")
+    uid=verified_uuid(uid)
+    state=journal.state(oid)
+    require(state is not None and state[0]==rev,"correction_revision_changed")
+    record=state[1]
+    target=json.loads(raw)
+    marker="PSIELAPKI Shopify "+oid+" operation "+op
+    path="/corrective_invoices/"+uid+".json"
+    index=correction_index(api)
+    n=number(record["invoice_number"])
+    history=history_for(index,n)
+    prior=set(record["indexed_correction_uuids"])
+    require(uid not in prior,"correction_already_in_history")
+    if set(history)==prior:
+        return "waiting_correction_index"
+    require(set(history)==prior|{uid},"remote_history_changed")
+    by_ref,by_number=index
+    old_index=({k:[t for t in v if t[0]!=uid] for k,v in by_ref.items() if any(t[0]!=uid for t in v)},
+               {k:[u for u in v if u!=uid] for k,v in by_number.items() if any(u!=uid for u in v)})
+    original=verify_effective(api,old_index,record)
+    doc=api.get(path)
+    verify_correction_readback(doc,uid,marker,record,target,original)
+    require(history[uid]==(number(doc["number"]),n),"correction_index_identity")
+    email=effects.status(uid,"email")
+    require(email!="reserved","email_uncertain")
+    if email not in ("accepted","confirmed"):
+        require(email is None,"unknown_email_state")
+        # Never silently resend a document finalized by another operator.
+        # A KSeF submission can itself change a business document's status.
+        ksef=effects.status(uid,"ksef")
+        require(doc["status"] in ("draft","issued") or
+                (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
+                "correction_finalized_outside_worker")
+        _,current=correction_plan(record,original,order)
+        require(all(current[k]==target[k] for k in ("invoice_rows","shopify_rows","sale_ids")),"order_changed_during_correction")
+        require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
+        verified_recipient(doc,client,target["recipient_digest"])
+        fresh_order(oid,order,client)
+        result=deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,target["recipient_digest"])
+        if result!="complete":
+            return result
+    require(effects.status(uid,"email") in ("accepted","confirmed"),"email_not_accepted")
+    if doc.get("client_tax_code"):
+        require(effects.status(uid,"ksef")=="confirmed","ksef_not_confirmed")
+    doc=api.get(path)
+    verify_correction_readback(doc,uid,marker,record,target,original)
+    if doc["status"]=="draft":
+        return "waiting_correction_finalization"
+    final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
+    verify_effective(api,correction_index(api),final)
+    # The remote UUID remains bound to this exact operation across restarts.
+    journal.confirm(op,uid,final)
+    # Reconcile the current order on the next pass; grouped events may include
+    # changes that arrived while this correction was being finalized.
+    return "waiting_reconcile"
 
 def process_order(api,journal,effects,oid,order,client,records,links,cut,policy):
     state=journal.state(oid)
-    with journal.tx() as db:
-        require(not db.execute("SELECT 1 FROM operations WHERE order_id=? AND status='reserved'",(oid,)).fetchone(),"uncertain_document_operation")
+    pending=pending_correction(journal,oid)
+    if pending:
+        return resume_correction(api,journal,effects,oid,order,client,policy,pending)
     if state is None and oid in records:
         verify_effective(api,correction_index(api),records[oid])
         journal.seed(oid,records[oid])
@@ -357,9 +431,9 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
             return result
     corr=post_correction(api,journal,oid,revision,record,original,order,client)
     if corr:
-        uid,doc,bound_digest=corr
-        fresh_order(oid,order,client)
-        return deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,bound_digest)
+        pending=pending_correction(journal,oid)
+        require(pending is not None,"missing_correction_reservation")
+        return resume_correction(api,journal,effects,oid,order,client,policy,pending)
     if not owned and not record["indexed_correction_uuids"]:
         return deliver(api,effects,record["invoice_uuid"],"original",original,client,order,policy,False,oid)
     return "complete"
@@ -433,6 +507,51 @@ def self_test():
             with patch.dict(os.environ,{"UNIFIED_PILOT_ORDER_ID":"123","UNIFIED_FULL_RELEASE":"confirmed"}):
                 with self.assertRaises(Hold):
                     release_scope()
+        def correction_fixture(self):
+            before={"key":"product:1","name":"TEST","tax_symbol":"23","quantity":1,
+                    "unit_net_price":1000,"net_price":1000,"tax_price":230,"gross_price":1230,"flat_rate_tax_symbol":"5.5"}
+            c={"email":"test@example.invalid","billingAddress":{"firstName":"Test","lastName":"One","address1":"A 1","zip":"00-001","city":"Warszawa"}}
+            original={"uuid":str(uuid4()),"number":"1/TEST","client_id":42,"currency":"PLN"}
+            record={"invoice_uuid":original["uuid"],"invoice_number":original["number"],"invoice_rows":[before],
+                    "shopify_rows":[before],"sale_ids":["sale1"],"shopify_updated_at":"2026-12-08T10:00:00Z","indexed_correction_uuids":[]}
+            target=dict(record,invoice_rows=[],shopify_rows=[],sale_ids=["sale1","sale2"],recipient_digest=recipient_digest(c))
+            self.j.seed("123",record)
+            op=self.j.reserve("123",0,"correction",target)
+            doc={"uuid":self.uid,"number":"1/KOR/TEST","corrected_invoice_number":"1/TEST",
+                 "notes":"PSIELAPKI Shopify 123 operation "+op,"status":"draft","client_id":42,"currency":"PLN",
+                 "gross_price":-1230,"net_price":-1000,"tax_price":-230,
+                 "services":[dict(before,group="1",correction=False),
+                             dict(before,group="1",correction=True,quantity=0,net_price=0,tax_price=0,gross_price=0)]}
+            return op,original,record,target,doc,c
+        def test_correction_draft_resume_without_duplicate(self):
+            op,original,record,target,doc,c=self.correction_fixture()
+            bind_correction(self.j,op,self.uid)
+            with self.assertRaises(Hold):
+                bind_correction(self.j,op,str(uuid4()))
+            api=Mock()
+            api.get.side_effect=lambda *a,**k:dict(doc)
+            index=({"1/TEST":[(self.uid,"1/KOR/TEST","1/TEST")]},{"1/KOR/TEST":[self.uid]})
+            with patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",{},c,"business",pending_correction(self.j,"123")),"waiting_correction_finalization")
+                self.assertEqual(self.j.state("123")[0],0)
+                doc["status"]="sent"
+                j=Journal(str(self.j.path))
+                self.assertEqual(resume_correction(api,j,Effects(j),"123",{},c,"business",pending_correction(j,"123")),"waiting_reconcile")
+                self.assertEqual(j.state("123")[0],1)
+                self.assertIsNone(pending_correction(j,"123"))
+                api.post.assert_called_once()
+                self.assertTrue(api.post.call_args.args[0].endswith("/deliver_via_email.json"))
+        def test_unbound_correction_never_reposted(self):
+            self.correction_fixture()
+            api=Mock()
+            with self.assertRaisesRegex(Hold,"uncertain_document_operation"):
+                resume_correction(api,self.j,self.e,"123",{},{},"business",pending_correction(self.j,"123"))
+            api.post.assert_not_called()
+        def test_correction_wrong_flat_rate_blocks_delivery(self):
+            op,original,record,target,doc,c=self.correction_fixture()
+            doc["services"][1]["flat_rate_tax_symbol"]=None
+            with self.assertRaisesRegex(Hold,"correction_flat_rate"):
+                verify_correction_readback(doc,self.uid,doc["notes"],record,target,original)
         def test_live_disabled(self):
             with patch.dict(os.environ,{"UNIFIED_MODE":"preview"}):
                 with self.assertRaises(Hold):
