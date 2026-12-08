@@ -773,33 +773,9 @@ def healthcheck() -> Tuple[str, int]:
 
 @app.route('/webhook/orders/create', methods=['POST'])
 def orders_create() -> Tuple[str, int]:
-    # The preview receiver must never issue an invoice from a real order.
-    if corrections.mode() == 'preview':
-        return 'Invoice creation disabled in preview', 503
-    raw = request.get_data()
-    signature = request.headers.get('X-Shopify-Hmac-Sha256', '')
-    if not verify_shopify_webhook(raw, signature):
-        abort(401)
-
-    event_id = request.headers.get('X-Shopify-Event-Id', '')
-    order = request.get_json(silent=True) or {}
-    order_id = str(order.get('id') or '')
-
-    if event_id and was_event_processed(event_id):
-        app.logger.info('Pomijam zduplikowany webhook event_id=%s order_id=%s', event_id, order_id)
-        return '', 200
-
-    if order_id and was_order_processed(order_id):
-        app.logger.info('Pomijam ponowne fakturowanie tego samego order_id=%s', order_id)
-        if event_id:
-            mark_processed(event_id, order_id, None)
-        return '', 200
-
-    invoice_uuid = create_invoice(order)
-    if invoice_uuid:
-        mark_processed(event_id, order_id, invoice_uuid)
-
-    return '', 200
+    # This branch is a preview-only receiver. Never fall back to the legacy
+    # invoice writer, even if a mode is missing, invalid or accidentally off.
+    return 'Invoice creation disabled on preview receiver', 503
 
 
 @app.route('/webhook/orders/cancelled', methods=['POST'])
@@ -810,7 +786,11 @@ def orders_create() -> Tuple[str, int]:
 def correction_webhook():
     if not verify_shopify_webhook(request.get_data(), request.headers.get('X-Shopify-Hmac-Sha256', '')):
         abort(401)
-    if corrections.mode() != 'preview':
+    try:
+        enabled = corrections.mode() == 'preview'
+    except RuntimeError:
+        enabled = False
+    if not enabled:
         return 'Corrections disabled', 503
     import shopify_auth
     if request.headers.get('X-Shopify-Shop-Domain', '').strip().lower() != shopify_auth.shop_domain():
