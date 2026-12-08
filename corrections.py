@@ -63,10 +63,15 @@ def record_baseline(order_id, uuid, services):
                    (str(order_id), uuid, json.dumps(services, ensure_ascii=False)))
 
 def order_id_for(topic, body):
+    if not isinstance(body, dict):
+        raise ReviewRequired("Expected JSON object")
     if topic == "refunds/create":
         value = body.get("order_id")
     elif topic == "orders/edited":
-        value = (body.get("order_edit") or body).get("order_id")
+        edit = body.get("order_edit")
+        if edit is not None and not isinstance(edit, dict):
+            raise ReviewRequired("Invalid order edit")
+        value = (edit if edit is not None else body).get("order_id")
     else:
         value = body.get("id")
     if not re.fullmatch(r"[0-9]+", str(value or "")):
@@ -74,12 +79,21 @@ def order_id_for(topic, body):
     return str(value)
 
 def enqueue(topic, event_id, body):
-    if topic not in TOPICS or not event_id:
+    if topic not in TOPICS or not isinstance(event_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", event_id):
         raise ReviewRequired("Missing/invalid topic or event ID")
     order_id = order_id_for(topic, body)
-    with connect() as db:
-        db.execute("INSERT OR IGNORE INTO correction_events(topic,event_id,order_id) VALUES (?,?,?)",
-                   (topic, event_id, order_id))
+    db = connect()
+    try:
+        with db:
+            db.execute("INSERT OR IGNORE INTO correction_events(topic,event_id,order_id) VALUES (?,?,?)",
+                       (topic, event_id, order_id))
+            saved = db.execute("SELECT order_id FROM correction_events WHERE topic=? AND event_id=?",
+                               (topic, event_id)).fetchone()
+            if not saved or saved[0] != order_id:
+                raise ReviewRequired("Event ID conflicts with stored order")
+    finally:
+        db.close()
+
 
 def money(amount):
     return int((Decimal(str(amount))*100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
