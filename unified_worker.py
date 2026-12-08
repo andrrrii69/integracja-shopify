@@ -53,6 +53,14 @@ def consumer_guard(client,doc=None):
             not any(str(a.get("key") or "").strip().casefold() in nipkeys and str(a.get("value") or "").strip() for a in attrs) and
             not (doc or {}).get("client_tax_code"),"business_document_manual_review")
 
+def production_key():
+    # The separate production credential was verified during the pilot.
+    # Do not copy it into other settings or expose it in logs.
+    keyname="INFAKT_PRODUCTION_API_KEY" if consumer_release() else "INFAKT_API_KEY"
+    key=os.getenv(keyname,"").strip()
+    require(bool(key),"production_key_required")
+    return key
+
 def live_config():
     require(os.getenv("UNIFIED_MODE")=="live","live_not_enabled")
     require(os.getenv("CORRECTIONS_MODE")=="preview","receiver_mode")
@@ -67,7 +75,7 @@ def live_config():
         require(os.getenv("UNIFIED_PILOT_APPROVED")=="yes","pilot_not_approved")
     cut=dt(os.environ["UNIFIED_CUTOVER_AT"])
     require(cut.tzinfo is not None and cut<=datetime.now(timezone.utc),"cutover_timestamp")
-    require(bool(os.getenv("INFAKT_API_KEY")),"production_key_required")
+    production_key()
     return cut
 
 KSEF_NOT_REQUESTED="Dla wybranego dokumentu nie zlecono wysyłki do KSeF."
@@ -97,7 +105,7 @@ def decode_ksef_response(response):
 class API(ReadAPI):
     def __init__(self):
         live_config()
-        super().__init__(os.environ["INFAKT_API_KEY"])
+        super().__init__(production_key())
     def get(self,path,params=None):
         if path.startswith("/ksef2/documents/") and path.endswith("/status.json"):
             return decode_ksef_response(self.session.get(BASE+path,params=params,timeout=25,allow_redirects=False))
@@ -584,6 +592,13 @@ def self_test():
             doc["services"][1]["flat_rate_tax_symbol"]=None
             with self.assertRaisesRegex(Hold,"correction_flat_rate"):
                 verify_correction_readback(doc,self.uid,doc["notes"],record,target,original)
+        def test_production_key_selection(self):
+            with patch.dict(os.environ,{"UNIFIED_RELEASE_PROFILE":"paid-consumer","UNIFIED_FULL_RELEASE":"confirmed",
+                     "INFAKT_PRODUCTION_API_KEY":"synthetic-production","INFAKT_API_KEY":"synthetic-sandbox"}):
+                self.assertEqual(production_key(),"synthetic-production")
+                with patch.dict(os.environ,{"INFAKT_PRODUCTION_API_KEY":""}):
+                    with self.assertRaises(Hold):
+                        production_key()
         def test_consumer_release_guard(self):
             with patch.dict(os.environ,{"UNIFIED_RELEASE_PROFILE":"paid-consumer","UNIFIED_FULL_RELEASE":"confirmed"}):
                 self.assertTrue(consumer_release())
@@ -700,4 +715,6 @@ if __name__=="__main__":
     if a.self_test:
         self_test()
     else:
+        # Fail closed before any live batch if local no-network tests regress.
+        self_test()
         batch()
