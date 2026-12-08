@@ -22,17 +22,7 @@ def require(ok,msg):
     if not ok:
         raise RuntimeError(msg)
 
-def load_baselines():
-    with sqlite3.connect("file:/var/data/historical_baselines.sqlite3?mode=ro",uri=True) as db:
-        audits=db.execute("SELECT snapshot_sha,expected_count,completed FROM baseline_audits").fetchall()
-        require(len(audits)==1 and audits[0][2]==1,"Incomplete baseline audit")
-        sha,count,_=audits[0]
-        rows=db.execute("SELECT order_id,status,payload FROM baseline_candidates WHERE snapshot_sha=?",(sha,)).fetchall()
-        require(len(rows)==count,"Baseline count mismatch")
-    with sqlite3.connect("file:/var/data/historical_links.sqlite3?mode=ro",uri=True) as db:
-        require(db.execute("SELECT snapshot_sha,shop FROM audit_metadata WHERE id=1").fetchone()==(sha,shopify_auth.shop_domain()),"Audit/shop mismatch")
-        historical={oid:status for oid,status in db.execute("SELECT order_id,status FROM historical_links")}
-    return {oid:json.loads(p) for oid,status,p in rows if status=="baseline_candidate"},historical
+from staged_registry import load as load_baselines
 
 def evaluate(oid,baselines,historical):
     if oid not in baselines:
@@ -69,6 +59,9 @@ def main():
                 topic TEXT NOT NULL,event_id TEXT NOT NULL,order_id TEXT NOT NULL,
                 checked_at TEXT NOT NULL,category TEXT NOT NULL,result TEXT NOT NULL,
                 PRIMARY KEY(topic,event_id))""")
+        with db:
+            for oid in baselines:
+                db.execute("DELETE FROM queue_preview_results WHERE order_id=? AND category='review' AND json_extract(result,'$.reason')='no_staged_invoice_mapping'",(oid,))
         print("QUEUE EVENTS TOTAL:",db.execute("SELECT COUNT(*) FROM correction_events").fetchone()[0],flush=True)
         for topic,n in db.execute("SELECT topic,COUNT(*) FROM correction_events GROUP BY topic ORDER BY topic"):
             print("QUEUE RECEIVED",topic,n,flush=True)
