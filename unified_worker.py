@@ -33,6 +33,13 @@ def require(ok,reason):
     if not ok:
         raise Hold(reason)
 
+def release_scope():
+    pilot=os.getenv("UNIFIED_PILOT_ORDER_ID","").strip()
+    full=os.getenv("UNIFIED_FULL_RELEASE","")=="confirmed"
+    require(not (pilot and full),"conflicting_release_scope")
+    require(full or (pilot.isascii() and pilot.isdecimal() and len(pilot)<=25 and int(pilot)>0),"explicit_pilot_or_full_release_required")
+    return None if full else pilot
+
 def live_config():
     require(os.getenv("UNIFIED_MODE")=="live","live_not_enabled")
     require(os.getenv("CORRECTIONS_MODE")=="preview","receiver_mode")
@@ -40,7 +47,11 @@ def live_config():
     require(ROOT.is_mount() and os.getenv("CORRECTIONS_DB_PATH")==str(QUEUE),"persistent_disk_required")
     require(os.getenv("UNIFIED_LEGACY_DISABLED")=="confirmed","legacy_cutover_not_confirmed")
     require(os.getenv("UNIFIED_KSEF_POLICY")=="business","ksef_policy_required")
-    require(os.getenv("UNIFIED_API_VALIDATED")=="yes","api_contract_not_validated")
+    pilot=release_scope()
+    if pilot is None:
+        require(os.getenv("UNIFIED_API_VALIDATED")=="yes","api_contract_not_validated")
+    else:
+        require(os.getenv("UNIFIED_PILOT_APPROVED")=="yes","pilot_not_approved")
     cut=dt(os.environ["UNIFIED_CUTOVER_AT"])
     require(cut.tzinfo is not None and cut<=datetime.now(timezone.utc),"cutover_timestamp")
     require(bool(os.getenv("INFAKT_API_KEY")),"production_key_required")
@@ -188,6 +199,26 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid,bound_digest=
     require(doc.get("uuid")==uid,"delivery_document_identity")
     buyer_tax=str(doc.get("client_tax_code") or "").strip()
     require(bool(buyer_tax)==bool(client.get("billingAddress",{}).get("company") or buyer_tax) or bool(buyer_tax),"delivery_buyer_type")
+    # For a fully paid original, verify payment before any delivery or KSeF
+    # submission. Otherwise a draft or inconsistent balance could be emailed.
+    if kind=="original" and order["displayFinancialStatus"]=="PAID":
+        require(money(shop_amount(order["netPaymentSet"]))==doc["gross_price"],"paid_amount_differs")
+        day=payment_date(oid,order)
+        require(day>=(doc.get("invoice_date") or doc.get("issue_date") or "9999"),"payment_before_issue_review")
+        if doc.get("paid_date")==day:
+            require(payment_confirmed(doc,day),"payment_balance_inconsistent")
+            effects.mark(uid,"paid","confirmed")
+        elif doc.get("paid_date"):
+            raise Hold("different_existing_paid_date")
+        else:
+            require(doc.get("paid_price")==doc["gross_price"] and doc.get("left_to_pay")==0,"payment_amount_update_requires_review")
+            effects.once(uid,"paid",lambda:api.post("/async/invoices/"+uid+"/paid.json",{"paid_date":day}))
+            latest=api.get(path)
+            if latest.get("paid_date")!=day:
+                return "waiting_paid"
+            require(payment_confirmed(latest,day),"payment_balance_inconsistent")
+            effects.mark(uid,"paid","confirmed")
+            doc=latest
     if owned:
         require(policy=="business","ksef_policy_required")
         if buyer_tax:
@@ -217,23 +248,6 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid,bound_digest=
             raise Hold("email_uncertain")
         effects.once(uid,"email",lambda:api.post("/"+resource+"/"+uid+"/deliver_via_email.json",
             {"print_type":"original","locale":"pl","recipient":recipient,"send_copy":False}))
-    # No automatic allocation of payments across a chain of corrected documents.
-    if kind=="original" and order["displayFinancialStatus"]=="PAID":
-        require(money(shop_amount(order["netPaymentSet"]))==doc["gross_price"],"paid_amount_differs")
-        day=payment_date(oid,order)
-        require(day>=(doc.get("invoice_date") or doc.get("issue_date") or "9999"),"payment_before_issue_review")
-        if doc.get("paid_date")==day:
-            require(payment_confirmed(doc,day),"payment_balance_inconsistent")
-            effects.mark(uid,"paid","confirmed")
-        elif doc.get("paid_date"):
-            raise Hold("different_existing_paid_date")
-        else:
-            effects.once(uid,"paid",lambda:api.post("/async/invoices/"+uid+"/paid.json",{"paid_date":day}))
-            latest=api.get(path)
-            if latest.get("paid_date")!=day:
-                return "waiting_paid"
-            require(payment_confirmed(latest,day),"payment_balance_inconsistent")
-            effects.mark(uid,"paid","confirmed")
     return "complete"
 
 def fresh_order(oid,order,client):
@@ -296,6 +310,11 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         state=journal.state(oid)
     if state is None:
         require(oid not in links and dt(client["createdAt"])>=cut,"historical_order_without_verified_mapping")
+        if release_scope() is not None:
+            require(order["displayFinancialStatus"]=="PAID","pilot_requires_paid_order")
+            body,_=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
+            require(not body["invoice"].get("client_tax_code"),"pilot_consumer_only")
+            require(payment_date(oid,order)==datetime.now(ZONE).date().isoformat(),"pilot_requires_today_payment")
         # A manual/external invoice may have been issued even after cutover.
         # Check both marker and date/total collisions before any new issue.
         day=dt(client["createdAt"]).astimezone(ZONE).date().isoformat()
@@ -306,7 +325,21 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         revision,record,original=post_original(api,journal,oid,order,client)
     else:
         revision,record=state
-        original=verify_effective(api,correction_index(api),record)
+        # A draft created by this worker can await confirmation of payment.
+        # Permit that exact draft only, with verified journal binding and no
+        # corrections. All other documents retain the strict fiscal guard.
+        original=api.get("/invoices/"+record["invoice_uuid"]+".json")
+        if original.get("status")=="draft":
+            with journal.tx() as db:
+                row=db.execute("SELECT id,target FROM operations WHERE order_id=? AND kind='original' AND status='verified' AND remote_uuid=?",(oid,record["invoice_uuid"])).fetchone()
+            require(bool(row) and revision==0 and not record["indexed_correction_uuids"],"unexpected_draft")
+            from fiscal_guard import history_for
+            from historical_corrections_check import number
+            require(not history_for(correction_index(api),number(record["invoice_number"])),"unexpected_draft_correction")
+            verify_original(original,json.loads(row[1]),"PSIELAPKI Shopify "+oid+" operation "+row[0])
+            require(original.get("uuid")==record["invoice_uuid"] and original.get("number")==record["invoice_number"],"draft_identity_changed")
+        else:
+            original=verify_effective(api,correction_index(api),record)
     # Resume delivery of only our own documents before another write.
     with journal.tx() as db:
         owned=db.execute("SELECT kind,remote_uuid,target FROM operations WHERE order_id=? AND status='verified' ORDER BY revision",(oid,)).fetchall()
@@ -333,6 +366,7 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
 
 def batch():
     cut=live_config()
+    pilot=release_scope()
     journal=Journal(str(ROOT/"unified_journal.sqlite3"))
     effects=Effects(journal)
     records,links=load()
@@ -345,8 +379,9 @@ def batch():
         db.commit()
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
-          WHERE r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
-          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 20""",(time.time()-60,)).fetchall()
+          WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?))
+            AND (? IS NULL OR e.order_id=?)
+          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 20""",(time.time()-60,pilot,pilot)).fetchall()
         groups={}
         for topic,eid,oid in events:
             groups.setdefault(oid,[]).append((topic,eid))
@@ -389,6 +424,15 @@ def self_test():
                 self.e.once(self.uid,"paid",fn)
             self.assertEqual(Effects(self.j).once(self.uid,"paid",fn),"reserved")
             fn.assert_called_once()
+        def test_release_scope(self):
+            with patch.dict(os.environ,{"UNIFIED_PILOT_ORDER_ID":"123","UNIFIED_FULL_RELEASE":""}):
+                self.assertEqual(release_scope(),"123")
+            with patch.dict(os.environ,{"UNIFIED_PILOT_ORDER_ID":"","UNIFIED_FULL_RELEASE":""}):
+                with self.assertRaises(Hold):
+                    release_scope()
+            with patch.dict(os.environ,{"UNIFIED_PILOT_ORDER_ID":"123","UNIFIED_FULL_RELEASE":"confirmed"}):
+                with self.assertRaises(Hold):
+                    release_scope()
         def test_live_disabled(self):
             with patch.dict(os.environ,{"UNIFIED_MODE":"preview"}):
                 with self.assertRaises(Hold):
