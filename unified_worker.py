@@ -536,6 +536,18 @@ def retry_exact_split_review(db):
             AND reason='NeedsReview:split_original_line_requires_review'""",("14126629454206",))
     db.commit()
 
+RETRYABLE_ORDER_CHANGES = (
+    "Hold:order_changed_before_write",
+    "NeedsReview:order_changed_during_read",
+)
+
+def retry_order_change_reviews(db):
+    # Re-read Shopify after a concurrent edit. Preserve the journal and
+    # delivery reservations so restarting an order cannot repeat a write.
+    db.execute("""UPDATE unified_event_results SET status='waiting'
+        WHERE status='review' AND reason IN (?,?)""", RETRYABLE_ORDER_CHANGES)
+    db.commit()
+
 def batch():
     cut=live_config()
     pilot=release_scope()
@@ -550,6 +562,7 @@ def batch():
          reason TEXT NOT NULL,checked_at REAL NOT NULL,PRIMARY KEY(topic,event_id))""")
         db.commit()
         retry_exact_split_review(db)
+        retry_order_change_reviews(db)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -567,6 +580,8 @@ def batch():
                 status="complete" if reason in ("complete",MANUAL_REFUND_DONE) else "waiting"
             except (Hold,NeedsReview,ReviewRequired,FiscalReview,LedgerConflict) as exc:
                 reason=type(exc).__name__+":"+str(exc)
+                if reason in RETRYABLE_ORDER_CHANGES:
+                    status="waiting"
             except (requests.RequestException,RuntimeError,sqlite3.Error,KeyError,ValueError,TypeError) as exc:
                 status,reason="waiting",type(exc).__name__
             with db:
@@ -614,6 +629,18 @@ def self_test():
                 db.execute("UPDATE unified_event_results SET status='review',reason='NeedsReview:split_original_line_requires_review' WHERE rowid=1")
                 retry_exact_split_review(db)
                 self.assertEqual(db.execute("SELECT status FROM unified_event_results WHERE rowid=1").fetchone(),("review",))
+        def test_retry_only_concurrent_order_changes(self):
+            with sqlite3.connect(":memory:") as db:
+                db.execute("CREATE TABLE unified_event_results(status TEXT,reason TEXT,checked_at REAL)")
+                db.executemany("INSERT INTO unified_event_results VALUES(?,?,?)",[
+                    ("review","Hold:order_changed_before_write",1),
+                    ("review","NeedsReview:order_changed_during_read",2),
+                    ("review","Hold:possible_existing_invoice",3),
+                    ("review","Hold:email_uncertain",4),
+                    ("complete","Hold:order_changed_before_write",5)])
+                retry_order_change_reviews(db)
+                self.assertEqual(db.execute("SELECT status,checked_at FROM unified_event_results ORDER BY rowid").fetchall(),
+                                 [("waiting",1),("waiting",2),("review",3),("review",4),("complete",5)])
         def test_effect_once(self):
             fn=Mock()
             self.assertEqual(self.e.once(self.uid,"email",fn),"accepted")
