@@ -9,7 +9,7 @@ import sys
 import argparse
 import hashlib
 import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from historical_invoice_check import identities
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +18,7 @@ import requests
 import shopify_auth
 from corrections import ReviewRequired, money, plan, shop_amount
 from historical_baselines import NeedsReview, signature, replay_one
+from historical_preview import shipping_vat_from_gross
 from historical_balances_check import amounts
 from invoice_ledger import LedgerConflict, verified_uuid
 from unified_documents import Journal, read_order as fetch_order_snapshot, original_plan, correction_plan, verify_original, total, dt, ZONE
@@ -372,20 +373,28 @@ def verify_correction_readback(doc,uid,marker,record,target,original):
             doc.get("corrected_invoice_number")==original["number"] and
             doc.get("client_id")==original["client_id"] and doc.get("currency")=="PLN" and
             doc.get("status") in STATUSES|{"draft"},"correction_identity_or_status")
+    if target.get("corrected_invoice_date"):
+        require(doc.get("corrected_invoice_date")==target["corrected_invoice_date"],"correction_original_date_mismatch")
     require(all(str(r.get("flat_rate_tax_symbol"))=="5.5" for r in doc["services"]),"correction_flat_rate")
     require(Counter(map(signature,replay_one(record["invoice_rows"],doc)))==
             Counter(map(signature,target["invoice_rows"])),"correction_readback")
     require(amounts(doc)==tuple(a-b for a,b in zip(total(target["invoice_rows"]),total(record["invoice_rows"]))),"correction_amount")
 
 def post_correction(api,journal,oid,revision,record,original,order,client):
-    body,target=correction_plan(record,original,order)
+    consumer=consumer_release()
+    body,target=correction_plan(record,original,order,round_shipping_gross=consumer)
     if body is None:
         return None
     consumer_guard(client,original)
-    if consumer_release():
+    if consumer:
         require(order["displayFinancialStatus"] in ("PAID","PARTIALLY_REFUNDED","REFUNDED") and
                 money(shop_amount(order["netPaymentSet"]))==money(shop_amount(order["currentTotalPriceSet"])),
                 "correction_payment_balance_manual_review")
+        gross_delta=total(target["invoice_rows"])[0]-total(record["invoice_rows"])[0]
+        if gross_delta<0:
+            anticipated={"gross_price":gross_delta}
+            require(confirmed_correction_refund_date(oid,order,anticipated,record["indexed_correction_uuids"]),
+                    "correction_refund_requires_verified_transaction")
     require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
     target["recipient_digest"]=recipient_digest(client)
     fresh_order(oid,order,client)
@@ -401,17 +410,29 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
     verify_correction_readback(doc,uid,marker,record,target,original)
     return uid,doc,target["recipient_digest"]
 
-def confirmed_correction_refund_date(oid,order,doc,prior):
-    # Attribute only the first correction to one successful PayU refund.
-    # Multiple or earlier refunds need an explicit transaction-to-correction mapping.
-    if prior or order["displayFinancialStatus"] not in ("REFUNDED","PARTIALLY_REFUNDED"):
-        return None
+def correction_refunds(oid,order):
     data=shopify_auth.graphql(PAY_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
     require(data and data["id"]==order["id"] and data["updatedAt"]==order["updatedAt"],
             "order_changed_before_write")
-    tx=data["transactions"]
-    require(len(tx)<100,"transaction_limit")
-    refunds=[r for r in tx if r["kind"]=="REFUND" and r["status"]!="FAILURE"]
+    require(len(data["transactions"])<100,"transaction_limit")
+    return [r for r in data["transactions"] if r["kind"]=="REFUND" and r["status"]!="FAILURE"]
+
+def pending_refund_matches_balance(oid,order):
+    paid=money(shop_amount(order["netPaymentSet"]))
+    current=money(shop_amount(order["currentTotalPriceSet"]))
+    if paid<=current:
+        return False
+    refunds=correction_refunds(oid,order)
+    return len(refunds)==1 and refunds[0]["status"]=="PENDING" and (
+        "payu" in (refunds[0].get("gateway") or "").casefold()
+        and money(shop_amount(refunds[0]["amountSet"]))==paid-current)
+
+def confirmed_correction_refund_date(oid,order,doc,prior):
+    # Attribute only the first correction to one successful PayU refund.
+    # Multiple refunds need an explicit transaction-to-correction mapping.
+    if prior or order["displayFinancialStatus"] not in ("REFUNDED","PARTIALLY_REFUNDED"):
+        return None
+    refunds=correction_refunds(oid,order)
     if len(refunds)!=1:
         return None
     refund=refunds[0]
@@ -420,8 +441,7 @@ def confirmed_correction_refund_date(oid,order,doc,prior):
             money(shop_amount(refund["amountSet"]))!=-doc["gross_price"]):
         return None
     day=dt(refund["processedAt"]).astimezone(ZONE).date().isoformat()
-    issue=doc.get("invoice_date") or doc.get("issue_date")
-    return day if issue and day>=issue else None
+    return day if day<=datetime.now(ZONE).date().isoformat() else None
 
 def settle_correction_refund(api,effects,uid,doc,day,verify):
     path="/corrective_invoices/"+uid+".json"
@@ -471,12 +491,9 @@ def rounded_shipping_target(target):
     require(row["key"].startswith("shipping:") and
             (row["quantity"],row["net_price"],row["tax_price"],row["gross_price"],row["tax_symbol"])
             ==(1,326,74,400,"23"),"shipping_rounding_unexpected_line")
-    rate=Decimal(row["tax_symbol"])
-    vat=int((Decimal(row["gross_price"])*rate/(100+rate)).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    vat=shipping_vat_from_gross(row)
     net=row["gross_price"]-vat
-    require(vat==row["tax_price"]+1 and
-            int((Decimal(net)*rate/100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==vat,
-            "shipping_rounding_not_reproducible")
+    require(vat==row["tax_price"]+1,"shipping_rounding_not_reproducible")
     return dict(target,invoice_rows=[dict(row,unit_net_price=net,net_price=net,tax_price=vat)],
                 shipping_vat_rounding={"key":row["key"],"shopify_tax_price":row["tax_price"],
                                        "invoice_tax_price":vat,"gross_price":row["gross_price"]})
@@ -579,7 +596,11 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         require(doc["status"]=="draft" or (needs_refund and settlement_started) or
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
-        _,current=correction_plan(record,original,order)
+        planned_rounding=target.get("round_shipping_gross",False)
+        _,current=correction_plan(record,original,order,round_shipping_gross=planned_rounding)
+        if planned_rounding:
+            require(current.get("shipping_vat_roundings")==target["shipping_vat_roundings"],
+                    "shipping_rounding_audit_changed")
         if shipping_rounding:
             current=rounded_shipping_target(current)
         require(all(current[k]==target[k] for k in ("invoice_rows","shopify_rows","sale_ids")),"order_changed_during_correction")
@@ -655,7 +676,11 @@ def manual_refund_exception(api,journal,order,client):
             "manual_refund_history_changed")
     if doc.get("status")=="draft":
         return "waiting_manual_correction_finalization"
-    require(doc.get("status")=="sent","manual_refund_send_not_verified")
+    # inFakt activity for this exact UUID records manual delivery before the
+    # refund was settled on 2026-12-09. Its paid status supersedes sent.
+    paid=(doc.get("status"),doc.get("paid_price"),doc.get("left_to_pay"),doc.get("paid_date"))
+    require(doc.get("status")=="sent" or paid==("paid",-11997,0,"2026-12-09"),
+            "manual_refund_send_not_verified")
     # Verify the full fiscal chain now nets to zero. Do not seed a false
     # Shopify baseline or change any other orders' reconciliation rules.
     verify_effective(api,index,{"invoice_uuid":MANUAL_REFUND_INVOICE,
@@ -675,6 +700,9 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         verify_effective(api,correction_index(api),records[oid])
         journal.seed(oid,records[oid])
         state=journal.state(oid)
+    if (state and consumer_release() and not state[1]["indexed_correction_uuids"]
+            and pending_refund_matches_balance(oid,order)):
+        return "waiting_correction_refund"
     if state is None:
         require(oid not in links and dt(client["createdAt"])>=cut,"historical_order_without_verified_mapping")
         if release_scope() is not None or consumer_release():
@@ -794,6 +822,17 @@ def retry_shipping_rounding_review(db,journal):
     db.execute("INSERT INTO unified_queue_migrations VALUES(?,?)",(migration,time.time()))
     db.commit()
 
+def retry_correction_reviews(db):
+    migration="2026-12-09-verified-correction-preflight"
+    if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
+                  (migration,time.time())).rowcount:
+        db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0
+            WHERE status='review' AND (reason IN ('Hold:correction_payment_balance_manual_review',
+                                                  'NeedsReview:unallocated_adjustment')
+                OR (order_id=? AND reason='Hold:manual_refund_send_not_verified'))""",
+            (MANUAL_REFUND_OID,))
+    db.commit()
+
 def batch():
     cut=live_config()
     pilot=release_scope()
@@ -810,6 +849,7 @@ def batch():
         retry_exact_split_review(db)
         retry_order_change_reviews(db)
         retry_shipping_rounding_review(db,journal)
+        retry_correction_reviews(db)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -952,6 +992,16 @@ def self_test():
             api.get.side_effect=[draft,paid]
             self.assertEqual(settle_correction_refund(api,self.e,self.uid,unsettled,day,Mock()),paid)
             self.assertEqual([x[0] for x in api.mock_calls],["set_correction_refund_amount","get","post","get"])
+        def test_pending_refund_uses_actual_unsettled_balance(self):
+            def bag(amount):
+                return {"shopMoney":{"amount":amount,"currencyCode":"PLN"}}
+            order={"netPaymentSet":bag("109.98"),"currentTotalPriceSet":bag("4.00")}
+            refund={"status":"PENDING","gateway":"PayU","amountSet":bag("105.98")}
+            with patch(__name__+".correction_refunds",return_value=[refund]):
+                self.assertTrue(pending_refund_matches_balance("123",order))
+                self.assertFalse(pending_refund_matches_balance("123",dict(order,currentTotalPriceSet=bag("4.01"))))
+            with patch(__name__+".correction_refunds",return_value=[dict(refund,status="SUCCESS")]):
+                self.assertFalse(pending_refund_matches_balance("123",order))
         def test_refund_date_requires_one_matching_payu_transaction(self):
             order={"id":"gid://shopify/Order/123","updatedAt":"snapshot","displayFinancialStatus":"PARTIALLY_REFUNDED"}
             tx={"kind":"REFUND","status":"SUCCESS","gateway":"PayU","processedAt":"2026-12-09T10:00:00Z",
@@ -1195,3 +1245,4 @@ if __name__=="__main__":
         # Fail closed before any live batch if local no-network tests regress.
         self_test()
         batch()
+

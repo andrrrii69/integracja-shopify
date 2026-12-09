@@ -140,7 +140,7 @@ def read_order(oid):
     require(bool(order and client) and order["id"]==client["id"]==gid,"order_unavailable")
     return order,client
 
-def correction_plan(record,original,order):
+def correction_plan(record,original,order,*,round_shipping_gross=False):
     target,sales=shop_state(order)
     if record.get("split_mode"):
         # Old records carry no grouped keys. Once a grouped line has changed,
@@ -150,7 +150,7 @@ def correction_plan(record,original,order):
                         r["key"] in grouped and r["quantity"]==2}
         _,target=exact_invoice_lines(target,active_grouped)
     require(not order["cancelledAt"] or not target,"cancelled_nonzero_balance")
-    result=proposal(record,target,sales)
+    result=proposal(record,target,sales,round_shipping_gross=round_shipping_gross)
     if result["category"]=="no_change":
         return None,record
     merged={r["key"]:r for r in record["invoice_rows"]}
@@ -163,9 +163,23 @@ def correction_plan(record,original,order):
     require(len({signature(r) for r in after})==len(after),"indistinguishable_invoice_lines")
     require(all(r.get("flat_rate_tax_symbol")=="5.5" for r in after),"flat_rate")
     payload=plan(original,record["invoice_rows"],after)
-    require(bool(payload),"empty_correction")
+    if not payload:
+        require(round_shipping_gross and after==record["invoice_rows"],"empty_correction")
+        return None,record
     payload["send_to_ksef"]=False
-    return payload,dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,shopify_updated_at=order["updatedAt"])
+    expected=dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,
+                  shopify_updated_at=order["updatedAt"],shipping_vat_roundings=result["shipping_vat_roundings"])
+    if round_shipping_gross:
+        original_date=original["invoice_date"]
+        document=payload["corrective_invoice"]
+        document.update(corrected_invoice_uuid=verified_uuid(original["uuid"]),
+                        corrected_invoice_date=original_date)
+        if original.get("sale_date"):
+            document["sale_date_before_correction"]=original["sale_date"]
+        for row in document["services"]:
+            row["group"]=int(row["group"])
+        expected.update(corrected_invoice_date=original_date,round_shipping_gross=True)
+    return payload,expected
 
 def verify_original(doc,expected,marker,require_flat_rate=True):
     require(doc.get("notes")==marker and doc.get("currency")=="PLN" and bool(doc.get("client_id")) and bool(doc.get("number")),"original_identity")
@@ -403,3 +417,4 @@ if __name__=="__main__":
     if sys.argv[1:]!=["--self-test"]:
         raise SystemExit("Use --self-test. This module cannot issue documents.")
     self_test()
+

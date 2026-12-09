@@ -7,7 +7,7 @@ import json
 import sqlite3
 from collections import Counter
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import shopify_auth
 from historical_baselines import QUERY, shop_state, NeedsReview
 from corrections import exact_service_rows, ReviewRequired, fetch_order
@@ -33,7 +33,18 @@ def financial(r):
 def totals(rows):
     return tuple(sum(r[k] for r in rows) for k in ("gross_price","tax_price"))
 
-def proposal(payload,shop_rows,sale_ids):
+def shipping_vat_from_gross(row):
+    """Use the verified gross amount for a single shipping line."""
+    require(row["key"].startswith("shipping:") and row["quantity"]==1,"shipping_line_quantity")
+    rate=Decimal(row["tax_symbol"])/100
+    gross=row["gross_price"]
+    vat=int((gross*rate/(1+rate)).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    require(abs(vat-row["tax_price"])<=1,"shipping_vat_difference_exceeds_rounding")
+    from_net=int(((gross-vat)*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    require(from_net==vat,"shipping_vat_not_representable_in_one_line")
+    return vat
+
+def proposal(payload,shop_rows,sale_ids,*,round_shipping_gross=False):
     old=index(payload["shopify_rows"])
     before=index(payload["invoice_rows"])
     target=index(shop_rows)
@@ -46,20 +57,35 @@ def proposal(payload,shop_rows,sale_ids):
         return {"category":"no_change","changed_lines":0}
     require(old_ids!=new_ids,"amount_changed_without_new_sales")
     after=dict(before)
+    rounding=dict(payload.get("shipping_vat_roundings",{}))
+    legacy_rounding=payload.get("shipping_vat_rounding")
+    if legacy_rounding and "shipping_vat_roundings" not in payload:
+        rounding[legacy_rounding["key"]]=legacy_rounding
     for k in changed:
         prior=old.get(k)
         actual=before.get(k)
         desired=target.get(k)
+        prior_rounding=rounding.pop(k,None)
+        shipping=round_shipping_gross and k.startswith("shipping:")
         # Full line removal reverses the actually invoiced amount, including old rounding.
         if desired is None:
             after.pop(k)
             continue
         if prior:
-            require(financial(prior)==financial(actual),"changed_line_has_historical_rounding")
+            if financial(prior)!=financial(actual):
+                actual_vat=actual["tax_price"]
+                require(shipping and financial(dict(prior,tax_price=actual_vat))==financial(actual)
+                        and prior_rounding=={"key":k,"shopify_tax_price":prior["tax_price"],
+                                            "invoice_tax_price":actual_vat,"gross_price":actual["gross_price"]}
+                        and shipping_vat_from_gross(prior)==actual_vat,"changed_line_has_historical_rounding")
             require(prior["name"]==desired["name"] and prior["tax_symbol"]==desired["tax_symbol"],"changed_name_or_tax_rate")
         rate=Decimal(desired["tax_symbol"])/100
+        vat=shipping_vat_from_gross(desired) if shipping else desired["tax_price"]
+        if vat!=desired["tax_price"]:
+            rounding[k]={"key":k,"shopify_tax_price":desired["tax_price"],
+                         "invoice_tax_price":vat,"gross_price":desired["gross_price"]}
         pieces=exact_service_rows(k,desired["name"],desired["quantity"],desired["gross_price"],
-                                  desired["tax_price"],rate,
+                                  vat,rate,
                                   (actual or {}).get("flat_rate_tax_symbol","5.5"),(actual or {}).get("unit"))
         require(len(pieces)==1 and pieces[0]["key"]==k,"split_line_review")
         after[k]=pieces[0]
@@ -68,6 +94,7 @@ def proposal(payload,shop_rows,sale_ids):
     return {"category":"proposal","changed_lines":len(changed),
             "gross_delta_grosze":next_g-prev_g,"vat_delta_grosze":next_t-prev_t,
             "shopify_gross_delta_grosze":totals(target.values())[0]-totals(old.values())[0],
+            "shipping_vat_roundings":rounding,
             "before":[before[k] for k in changed if k in before],
             "after":[after[k] for k in changed if k in after]}
 
@@ -150,6 +177,24 @@ def self_test():
         def test_changed_rounded_line_review(self):
             with self.assertRaises(NeedsReview):
                 proposal(base(inv(2,248,46),shop(2,246,46)),[shop(1,123,23)],["a","b"])
+        def test_shipping_vat_uses_verified_gross_in_one_line(self):
+            before=dict(inv(1,1399,262),key="shipping:1")
+            old=dict(shop(1,1399,262),key=before["key"])
+            desired=dict(shop(1,400,74),key=before["key"])
+            result=proposal(base(before,old),[desired],["a","b"],round_shipping_gross=True)
+            self.assertEqual(len(result["after"]),1)
+            row=result["after"][0]
+            self.assertEqual((row["gross_price"],row["net_price"],row["tax_price"]),(400,325,75))
+            self.assertEqual((result["gross_delta_grosze"],result["vat_delta_grosze"]),(-999,-187))
+            self.assertEqual(desired["tax_price"],74)
+            previous=dict(base(row,desired),sale_ids=["a","b"],shipping_vat_roundings=result["shipping_vat_roundings"])
+            next_row=dict(shop(1,399,75),key=before["key"])
+            self.assertEqual(proposal(previous,[next_row],["a","b","c"],round_shipping_gross=True)["gross_delta_grosze"],-1)
+            with self.assertRaisesRegex(NeedsReview,"changed_line_has_historical_rounding"):
+                proposal(dict(previous,shipping_vat_roundings={}),[next_row],["a","b","c"],round_shipping_gross=True)
+        def test_shipping_gross_unrepresentable_at_whole_net_cents(self):
+            with self.assertRaisesRegex(NeedsReview,"shipping_vat_not_representable_in_one_line"):
+                shipping_vat_from_gross(dict(shop(1,398,74),key="shipping:1"))
         def test_missing_sale_history(self):
             with self.assertRaises(NeedsReview):
                 proposal(base(inv(1,123,23),shop(1,123,23)),[],["b"])
@@ -169,3 +214,4 @@ if __name__=="__main__":
         self_test()
     else:
         run()
+
