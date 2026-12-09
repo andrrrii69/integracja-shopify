@@ -522,6 +522,20 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
         return deliver(api,effects,record["invoice_uuid"],"original",original,client,order,policy,False,oid)
     return "complete"
 
+def retry_exact_split_review(db):
+    """Retry the old, pre-write planning rejection once, without clearing any
+    reservation or reopening unrelated reviews. The ordinary duplicate and
+    payment checks still run before issuance."""
+    db.execute("""CREATE TABLE IF NOT EXISTS unified_queue_migrations(
+        name TEXT PRIMARY KEY, applied_at REAL NOT NULL)""")
+    if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
+        ("2026-12-09-exact-split-10489",time.time())).rowcount:
+        db.execute("""UPDATE unified_event_results SET status='waiting',
+            reason='retry_exact_split_plan',checked_at=0
+            WHERE order_id=? AND status='review'
+            AND reason='NeedsReview:split_original_line_requires_review'""",("14126629454206",))
+    db.commit()
+
 def batch():
     cut=live_config()
     pilot=release_scope()
@@ -535,6 +549,7 @@ def batch():
          topic TEXT NOT NULL,event_id TEXT NOT NULL,order_id TEXT NOT NULL,status TEXT NOT NULL,
          reason TEXT NOT NULL,checked_at REAL NOT NULL,PRIMARY KEY(topic,event_id))""")
         db.commit()
+        retry_exact_split_review(db)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -586,6 +601,19 @@ def self_test():
             with self.assertRaisesRegex(Hold,"manual_refund_order_changed"):
                 manual_refund_exception(api,self.j,o,{"id":gid,"displayFinancialStatus":"REFUNDED"})
             api.post.assert_not_called()
+        def test_retry_only_exact_split_review_once(self):
+            with sqlite3.connect(":memory:") as db:
+                db.execute("CREATE TABLE unified_event_results(order_id TEXT,status TEXT,reason TEXT,checked_at REAL)")
+                db.executemany("INSERT INTO unified_event_results VALUES(?,?,?,?)",[
+                    ("14126629454206","review","NeedsReview:split_original_line_requires_review",1),
+                    ("14126629454206","review","Hold:possible_existing_invoice",1),
+                    ("123","review","NeedsReview:split_original_line_requires_review",1)])
+                retry_exact_split_review(db)
+                self.assertEqual(db.execute("SELECT status FROM unified_event_results ORDER BY rowid").fetchall(),
+                                 [("waiting",),("review",),("review",)])
+                db.execute("UPDATE unified_event_results SET status='review',reason='NeedsReview:split_original_line_requires_review' WHERE rowid=1")
+                retry_exact_split_review(db)
+                self.assertEqual(db.execute("SELECT status FROM unified_event_results WHERE rowid=1").fetchone(),("review",))
         def test_effect_once(self):
             fn=Mock()
             self.assertEqual(self.e.once(self.uid,"email",fn),"accepted")
