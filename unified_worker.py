@@ -740,6 +740,30 @@ def retry_order_change_reviews(db):
         WHERE status='review' AND reason IN (?,?)""", RETRYABLE_ORDER_CHANGES)
     db.commit()
 
+
+def log_shipping_rounding(status,reason):
+    code=reason if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.\-]{0,90}",reason) else "detail_omitted"
+    print("SHIPPING ROUNDING",status,code,flush=True)
+
+def retry_shipping_rounding_review(db,journal):
+    migration="2026-12-09-shipping-rounding-bound-draft"
+    if db.execute("SELECT 1 FROM unified_queue_migrations WHERE name=?",(migration,)).fetchone():
+        return
+    pending=pending_correction(journal,SHIPPING_ROUNDING_ORDER)
+    matches=bool(pending and (pending[0],pending[2],pending[4])==(
+        SHIPPING_ROUNDING_OPERATION,"correction",SHIPPING_ROUNDING_UUID))
+    if matches:
+        for status,reason in db.execute("""SELECT DISTINCT status,reason FROM unified_event_results
+            WHERE order_id=?""",(SHIPPING_ROUNDING_ORDER,)):
+            log_shipping_rounding(status,reason)
+        db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
+            reason='shipping_rounding_draft_recheck'
+            WHERE order_id=? AND status='review'""",(SHIPPING_ROUNDING_ORDER,))
+    else:
+        log_shipping_rounding("review","bound_operation_not_found")
+    db.execute("INSERT INTO unified_queue_migrations VALUES(?,?)",(migration,time.time()))
+    db.commit()
+
 def batch():
     cut=live_config()
     pilot=release_scope()
@@ -755,14 +779,7 @@ def batch():
         db.commit()
         retry_exact_split_review(db)
         retry_order_change_reviews(db)
-        if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
-                      ("2026-12-09-shipping-rounding-10092",time.time())).rowcount:
-            db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
-                reason='shipping_rounding_draft_recheck'
-                WHERE order_id=? AND status='review'
-                AND reason IN ('Hold:correction_readback','Hold:correction_amount')""",
-                (SHIPPING_ROUNDING_ORDER,))
-        db.commit()
+        retry_shipping_rounding_review(db,journal)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -787,6 +804,8 @@ def batch():
             with db:
                 db.executemany("INSERT OR REPLACE INTO unified_event_results VALUES(?,?,?,?,?,?)",
                     [(t,e,oid,status,reason[:180],time.time()) for t,e in keys])
+            if oid==SHIPPING_ROUNDING_ORDER:
+                log_shipping_rounding(status,reason)
             print("UNIFIED",oid,status,reason[:180],flush=True)
         print("UNIFIED BATCH",len(events),flush=True)
 

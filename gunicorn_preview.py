@@ -7,6 +7,7 @@ records a local heartbeat. A file lock excludes overlapping worker processes.
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -35,7 +36,7 @@ def record(status,detail):
         db.execute("INSERT OR REPLACE INTO worker_status VALUES(1,?,?,?)",
                    (datetime.now(timezone.utc).isoformat(),status,detail))
 
-def run_batch():
+def run_batch(logger):
     live=os.getenv("UNIFIED_MODE")=="live"
     command=[sys.executable,"unified_worker.py","--once"] if live else [sys.executable,"queue_preview.py","--once","--limit","10"]
     proc=subprocess.run(command,
@@ -49,6 +50,10 @@ def run_batch():
         record("error","exit="+str(proc.returncode))
         return False
     if live:
+        # Only structured status codes for this repair, no API or recipient data.
+        for line in proc.stdout.splitlines():
+            if re.fullmatch(r"SHIPPING ROUNDING (?:complete|waiting|review) [A-Za-z_][A-Za-z0-9_:.\-]{0,90}",line):
+                logger.info("%s",line)
         record("ok","live batch completed; inspect unified_event_results")
         return True
     if "PREVIEW ONLY; ALL OPERATIONAL EVENTS RETAINED; NO INFAKT OR SHOPIFY WRITES" not in proc.stdout:
@@ -74,7 +79,7 @@ def loop(stop,logger):
                     stop.wait(10)
                     continue
                 try:
-                    ok=run_batch()
+                    ok=run_batch(logger)
                     if not ok:
                         logger.warning("Preview batch needs retry; events retained")
                 except Exception as exc:
