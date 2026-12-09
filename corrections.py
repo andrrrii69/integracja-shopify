@@ -131,11 +131,14 @@ def exact_product_amount(line):
     return shop_amount(line["originalTotalSet"]) - sum(
         (shop_amount(a["allocatedAmountSet"]) for a in line["discountAllocations"]), Decimal(0))
 
-def exact_service_rows(key, name, qty, gross, tax, rate, flat_rate, unit=None):
+def rounded_net_vat(net, rate):
+    return int((Decimal(net)*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+
+def exact_service_rows(key, name, qty, gross, tax, rate, flat_rate, unit=None, *, preserve_totals=False):
     """Preserve Shopify gross AND VAT, and ensure net=quantity*unit_net.
     If quantity pricing cannot represent the exact net, split into individual units.
-    The sandbox has verified explicit totals for quantity-one services only.
-    Grouped services are used only when their regular net calculation agrees."""
+    With explicit invoice totals, quantity and unit net must still multiply
+    to the provided net. Otherwise ordinary grouped net VAT must also agree."""
     if type(qty) is not int or qty <= 0 or gross < 0 or not 0 <= tax <= gross:
         raise ReviewRequired("Invalid quantity or line VAT")
     net = gross-tax
@@ -149,7 +152,7 @@ def exact_service_rows(key, name, qty, gross, tax, rate, flat_rate, unit=None):
             row["unit"]=unit
         gross_cents(row)
         return row
-    if net%qty==0 and (qty==1 or int((Decimal(net)*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==tax):
+    if net%qty==0 and (preserve_totals or qty==1 or rounded_net_vat(net,rate)==tax):
         return [make(key,qty,net,tax,gross)]
     if qty>250:
         raise ReviewRequired("Too many units for safe split")
@@ -384,3 +387,4 @@ if __name__ == "__main__":
         raise SystemExit("Set CORRECTIONS_MODE=preview")
     while process_one():
         pass
+

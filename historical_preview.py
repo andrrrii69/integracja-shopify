@@ -44,7 +44,7 @@ def shipping_vat_from_gross(row):
     require(from_net==vat,"shipping_vat_not_representable_in_one_line")
     return vat
 
-def proposal(payload,shop_rows,sale_ids,*,round_shipping_gross=False):
+def proposal(payload,shop_rows,sale_ids,*,round_shipping_gross=False,preserve_totals=False):
     old=index(payload["shopify_rows"])
     before=index(payload["invoice_rows"])
     target=index(shop_rows)
@@ -66,7 +66,7 @@ def proposal(payload,shop_rows,sale_ids,*,round_shipping_gross=False):
         actual=before.get(k)
         desired=target.get(k)
         prior_rounding=rounding.pop(k,None)
-        shipping=round_shipping_gross and k.startswith("shipping:")
+        shipping=k.startswith("shipping:")
         # Full line removal reverses the actually invoiced amount, including old rounding.
         if desired is None:
             after.pop(k)
@@ -74,19 +74,21 @@ def proposal(payload,shop_rows,sale_ids,*,round_shipping_gross=False):
         if prior:
             if financial(prior)!=financial(actual):
                 actual_vat=actual["tax_price"]
-                require(shipping and financial(dict(prior,tax_price=actual_vat))==financial(actual)
+                require(shipping and (round_shipping_gross or preserve_totals)
+                        and financial(dict(prior,tax_price=actual_vat))==financial(actual)
                         and prior_rounding=={"key":k,"shopify_tax_price":prior["tax_price"],
                                             "invoice_tax_price":actual_vat,"gross_price":actual["gross_price"]}
                         and shipping_vat_from_gross(prior)==actual_vat,"changed_line_has_historical_rounding")
             require(prior["name"]==desired["name"] and prior["tax_symbol"]==desired["tax_symbol"],"changed_name_or_tax_rate")
         rate=Decimal(desired["tax_symbol"])/100
-        vat=shipping_vat_from_gross(desired) if shipping else desired["tax_price"]
+        vat=shipping_vat_from_gross(desired) if shipping and round_shipping_gross else desired["tax_price"]
         if vat!=desired["tax_price"]:
             rounding[k]={"key":k,"shopify_tax_price":desired["tax_price"],
                          "invoice_tax_price":vat,"gross_price":desired["gross_price"]}
         pieces=exact_service_rows(k,desired["name"],desired["quantity"],desired["gross_price"],
                                   vat,rate,
-                                  (actual or {}).get("flat_rate_tax_symbol","5.5"),(actual or {}).get("unit"))
+                                  (actual or {}).get("flat_rate_tax_symbol","5.5"),(actual or {}).get("unit"),
+                                  preserve_totals=preserve_totals)
         require(len(pieces)==1 and pieces[0]["key"]==k,"split_line_review")
         after[k]=pieces[0]
     prev_g,prev_t=totals(before.values())

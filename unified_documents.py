@@ -9,12 +9,12 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from collections import Counter
 import shopify_auth
-from corrections import exact_service_rows, plan, money, shop_amount
+from corrections import exact_service_rows, plan, money, rounded_net_vat, shop_amount
 from historical_baselines import QUERY, shop_state, service, signature, NeedsReview
 from historical_preview import proposal
 from historical_balances_check import amounts
@@ -39,7 +39,7 @@ def dt(value):
 def total(rows):
     return tuple(sum(r[k] for r in rows) for k in ("gross_price","net_price","tax_price"))
 
-def exact_invoice_lines(shop_rows, grouped_address_keys=()):
+def exact_invoice_lines(shop_rows, grouped_address_keys=(), *, preserve_totals=False):
     """Split only when every individual unit has ordinary exact VAT arithmetic.
     Give units stable, distinct fiscal names and keys so correction replay can
     identify them unambiguously, even when their prices are identical.
@@ -49,7 +49,7 @@ def exact_invoice_lines(shop_rows, grouped_address_keys=()):
     for r in shop_rows:
         rate=Decimal(r["tax_symbol"])/100
         pieces=exact_service_rows(r["key"],r["name"],r["quantity"],r["gross_price"],
-                                  r["tax_price"],rate,"5.5")
+                                  r["tax_price"],rate,"5.5",preserve_totals=preserve_totals)
         # Sandbox verified this exact grouped row and the return of one unit.
         if (r["key"] in grouped_address_keys and
                 (r["quantity"],r["gross_price"],r["tax_price"],r["tax_symbol"])==(2,7998,1496,"23")):
@@ -58,7 +58,7 @@ def exact_invoice_lines(shop_rows, grouped_address_keys=()):
         if len(pieces)>1:
             for i,piece in enumerate(pieces,1):
                 require(piece["quantity"]==1 and
-                        int((Decimal(piece["net_price"])*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==piece["tax_price"],
+                        (preserve_totals or rounded_net_vat(piece["net_price"],rate)==piece["tax_price"]),
                         "split_unit_vat_requires_review")
                 piece["name"]=r["name"]+" (szt. "+str(i)+")"
                 require(len(piece["name"])<=255,"split_line_name_requires_review")
@@ -72,7 +72,13 @@ def exact_invoice_lines(shop_rows, grouped_address_keys=()):
             sum(r["quantity"] for r in shop_rows)==sum(r["quantity"] for r in rows),"split_totals_mismatch")
     return sorted(rows,key=lambda r:r["key"]),sorted(expanded,key=lambda r:r["key"])
 
-def original_plan(order,client,series="A"):
+def set_explicit_totals(services):
+    for row in services:
+        rate=Decimal(row["tax_symbol"])/100
+        if row["quantity"] and rounded_net_vat(row["net_price"],rate)!=row["tax_price"]:
+            row["user_calculated"]=True
+
+def original_plan(order,client,series="A",*,preserve_totals=False):
     require(order["id"]==client["id"] and order["updatedAt"]==client["updatedAt"],"order_changed_during_read")
     require(not client["test"] and not order["cancelledAt"] and not client["cancelledAt"],"test_or_cancelled")
     require(len(order["agreements"]["nodes"])==1 and order["agreements"]["nodes"][0]["reason"]=="ORDER","original_already_edited")
@@ -80,7 +86,7 @@ def original_plan(order,client,series="A"):
     shop_rows,sales=shop_state(order)
     candidates={r["key"] for r in shop_rows if
                 r["key"].startswith("product:") and r["name"].strip().casefold()=="adresówka dla psa"}
-    rows,expanded=exact_invoice_lines(shop_rows,candidates)
+    rows,expanded=exact_invoice_lines(shop_rows,candidates,preserve_totals=preserve_totals)
     grouped_address_keys=sorted(r["key"] for r in rows if r["key"] in candidates and
                                 (r["quantity"],r["gross_price"],r["tax_price"],r["tax_symbol"])==(2,7998,1496,"23"))
     require(bool(rows) and total(rows)[0]>0,"empty_original")
@@ -123,13 +129,16 @@ def original_plan(order,client,series="A"):
         "services":[dict({k:v for k,v in r.items() if k!="key"},
                          **({"unit_gross_price":3999} if r["key"] in grouped_address_keys else {}))
                     for r in rows]},"send_to_ksef":False}
+    if preserve_totals:
+        set_explicit_totals(payload["invoice"]["services"])
     if nip:
         payload["invoice"]["client_tax_code"]=nip
     if paid:
         payload["invoice"]["paid_price"]=paid
     if client.get("email"):
         payload["invoice"]["client_email"]=client["email"]
-    return payload,{"invoice_rows":rows,"shopify_rows":expanded,"split_mode":True,"grouped_address_keys":grouped_address_keys,"sale_ids":sales,
+    return payload,{"invoice_rows":rows,"shopify_rows":expanded,"split_mode":True,"grouped_address_keys":grouped_address_keys,
+                    "original_preserve_totals":preserve_totals,"sale_ids":sales,
                     "shopify_updated_at":order["updatedAt"],"indexed_correction_uuids":[]}
 
 def read_order(oid):
@@ -140,7 +149,7 @@ def read_order(oid):
     require(bool(order and client) and order["id"]==client["id"]==gid,"order_unavailable")
     return order,client
 
-def correction_plan(record,original,order,*,round_shipping_gross=False):
+def correction_plan(record,original,order,*,round_shipping_gross=False,preserve_totals=False):
     target,sales=shop_state(order)
     if record.get("split_mode"):
         # Old records carry no grouped keys. Once a grouped line has changed,
@@ -148,9 +157,9 @@ def correction_plan(record,original,order,*,round_shipping_gross=False):
         grouped=set(record.get("grouped_address_keys",()))
         active_grouped={r["key"] for r in record["invoice_rows"] if
                         r["key"] in grouped and r["quantity"]==2}
-        _,target=exact_invoice_lines(target,active_grouped)
+        _,target=exact_invoice_lines(target,active_grouped,preserve_totals=record.get("original_preserve_totals",False))
     require(not order["cancelledAt"] or not target,"cancelled_nonzero_balance")
-    result=proposal(record,target,sales,round_shipping_gross=round_shipping_gross)
+    result=proposal(record,target,sales,round_shipping_gross=round_shipping_gross,preserve_totals=preserve_totals)
     if result["category"]=="no_change":
         return None,record
     merged={r["key"]:r for r in record["invoice_rows"]}
@@ -164,12 +173,12 @@ def correction_plan(record,original,order,*,round_shipping_gross=False):
     require(all(r.get("flat_rate_tax_symbol")=="5.5" for r in after),"flat_rate")
     payload=plan(original,record["invoice_rows"],after)
     if not payload:
-        require(round_shipping_gross and after==record["invoice_rows"],"empty_correction")
+        require((round_shipping_gross or preserve_totals) and after==record["invoice_rows"],"empty_correction")
         return None,record
     payload["send_to_ksef"]=False
     expected=dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,
                   shopify_updated_at=order["updatedAt"],shipping_vat_roundings=result["shipping_vat_roundings"])
-    if round_shipping_gross:
+    if round_shipping_gross or preserve_totals:
         original_date=original["invoice_date"]
         document=payload["corrective_invoice"]
         document.update(corrected_invoice_uuid=verified_uuid(original["uuid"]),
@@ -178,7 +187,10 @@ def correction_plan(record,original,order,*,round_shipping_gross=False):
             document["sale_date_before_correction"]=original["sale_date"]
         for row in document["services"]:
             row["group"]=int(row["group"])
-        expected.update(corrected_invoice_date=original_date,round_shipping_gross=True)
+        if preserve_totals:
+            set_explicit_totals(document["services"])
+        expected.update(corrected_invoice_date=original_date,round_shipping_gross=round_shipping_gross,
+                        correction_preserve_totals=preserve_totals)
     return payload,expected
 
 def verify_original(doc,expected,marker,require_flat_rate=True):
@@ -355,6 +367,17 @@ def self_test():
             services=body["corrective_invoice"]["services"]
             replayed=replay_one(r["invoice_rows"],{"services":services,"gross_price":-3999,"net_price":-3251,"tax_price":-748})
             self.assertEqual(Counter(map(signature,replayed)),Counter(map(signature,target["invoice_rows"])))
+        def test_exact_vat_can_keep_two_harnesses_in_one_line(self):
+            sale=self.o["agreements"]["nodes"][0]["sales"]["nodes"][0]
+            sale.update(quantity=2,totalAmount=bag("199.98"),totalTaxAmount=bag("37.40"),
+                        taxes=[{"taxLine":{"rate":.23},"amount":bag("37.40")}])
+            self.o.update(currentTotalPriceSet=bag("199.98"),currentTotalTaxSet=bag("37.40"),netPaymentSet=bag("199.98"))
+            body,record=original_plan(self.o,self.c,preserve_totals=True)
+            self.assertEqual(total(record["invoice_rows"]),(19998,16258,3740))
+            [row]=body["invoice"]["services"]
+            self.assertTrue(row["user_calculated"])
+            self.assertEqual((row["quantity"],row["unit_net_price"]),(2,8129))
+            self.assertIsNone(correction_plan(record,{},self.o,preserve_totals=True)[0])
         def test_unsafe_split_vat_blocked(self):
             row={"key":"product:1","name":"TEST","quantity":2,"gross_price":7998,"tax_price":1494,"tax_symbol":"23"}
             with self.assertRaisesRegex(NeedsReview,"split_unit_vat_requires_review"):

@@ -300,6 +300,10 @@ def deliver(api,effects,uid,kind,doc,client,order,policy,owned,oid,bound_digest=
             if latest.get("paid_date")!=day:
                 return "waiting_paid"
             require(payment_confirmed(latest,day),"payment_balance_inconsistent")
+            if "services" in doc:
+                require(amounts(latest)==amounts(doc) and
+                        Counter(map(signature,latest["services"]))==Counter(map(signature,doc["services"])),
+                        "invoice_amounts_changed_during_payment")
             effects.mark(uid,"paid","confirmed")
             doc=latest
     if owned:
@@ -338,7 +342,7 @@ def fresh_order(oid,order,client):
     require(current==order and current_client==client,"order_changed_before_write")
 
 def post_original(api,journal,oid,order,client):
-    body,target=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
+    body,target=original_plan(order,client,os.getenv("INFAKT_SERIES","A"),preserve_totals=consumer_release())
     # Before issuing, require a valid email and use known original identity.
     target["recipient_digest"]=recipient_digest(client)
     fresh_order(oid,order,client)
@@ -382,7 +386,7 @@ def verify_correction_readback(doc,uid,marker,record,target,original):
 
 def post_correction(api,journal,oid,revision,record,original,order,client):
     consumer=consumer_release()
-    body,target=correction_plan(record,original,order,round_shipping_gross=consumer)
+    body,target=correction_plan(record,original,order,preserve_totals=consumer)
     if body is None:
         return None
     consumer_guard(client,original)
@@ -393,8 +397,11 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
         gross_delta=total(target["invoice_rows"])[0]-total(record["invoice_rows"])[0]
         if gross_delta<0:
             anticipated={"gross_price":gross_delta}
-            require(confirmed_correction_refund_date(oid,order,anticipated,record["indexed_correction_uuids"]),
-                    "correction_refund_requires_verified_transaction")
+            refund_day=confirmed_correction_refund_date(oid,order,anticipated,record["indexed_correction_uuids"])
+            require(refund_day,"correction_refund_requires_verified_transaction")
+            # An amount-only PUT recalculates explicitly supplied line VAT.
+            body["corrective_invoice"]["paid_price"]=gross_delta
+            target["refund_paid_date"]=refund_day
     require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
     target["recipient_digest"]=recipient_digest(client)
     fresh_order(oid,order,client)
@@ -584,7 +591,7 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     email=effects.status(uid,"email")
     require(email!="reserved","email_uncertain")
     emailed=email in ("accepted","confirmed")
-    settlement_started=effects.status(uid,"refund_amount") is not None
+    settlement_started=any(effects.status(uid,k) is not None for k in ("refund_amount","refund_paid"))
     refunded=order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED")
     needs_refund=consumer_release() and doc["gross_price"]<0 and (settlement_started or refunded or not emailed)
     refund_day=None
@@ -597,8 +604,10 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
         planned_rounding=target.get("round_shipping_gross",False)
-        _,current=correction_plan(record,original,order,round_shipping_gross=planned_rounding)
-        if planned_rounding:
+        preserve_totals=target.get("correction_preserve_totals",False)
+        _,current=correction_plan(record,original,order,round_shipping_gross=planned_rounding,
+                                  preserve_totals=preserve_totals)
+        if planned_rounding or preserve_totals:
             require(current.get("shipping_vat_roundings")==target["shipping_vat_roundings"],
                     "shipping_rounding_audit_changed")
         if shipping_rounding:
@@ -617,6 +626,10 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
                 "correction_refund_order_balance_changed")
         refund_day=confirmed_correction_refund_date(oid,order,doc,prior)
         require(refund_day is not None,"correction_refund_requires_verified_transaction")
+        if target.get("correction_preserve_totals"):
+            require(refund_day==target.get("refund_paid_date") and
+                    (doc.get("paid_price"),doc.get("left_to_pay"))==(doc["gross_price"],0),
+                    "correction_prepaid_amount_unverified")
         fresh_order(oid,order,client)
         doc=settle_correction_refund(api,effects,uid,doc,refund_day,
             lambda row:verify_correction_readback(row,uid,marker,record,target,original))
@@ -709,7 +722,7 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
             if consumer_release() and order["displayFinancialStatus"] in ("PENDING","AUTHORIZED","PARTIALLY_PAID"):
                 return "waiting_payment_manual_review"
             require(order["displayFinancialStatus"]=="PAID","paid_order_required")
-            body,_=original_plan(order,client,os.getenv("INFAKT_SERIES","A"))
+            body,_=original_plan(order,client,os.getenv("INFAKT_SERIES","A"),preserve_totals=consumer_release())
             require(not body["invoice"].get("client_tax_code"),"consumer_only")
             require(payment_date(oid,order)==datetime.now(ZONE).date().isoformat(),"payment_date_manual_review")
         # A manual/external invoice may have been issued even after cutover.
@@ -992,6 +1005,27 @@ def self_test():
             api.get.side_effect=[draft,paid]
             self.assertEqual(settle_correction_refund(api,self.e,self.uid,unsettled,day,Mock()),paid)
             self.assertEqual([x[0] for x in api.mock_calls],["set_correction_refund_amount","get","post","get"])
+        def test_correction_includes_refund_amount_in_creation(self):
+            def bag(amount):
+                return {"shopMoney":{"amount":amount,"currencyCode":"PLN"}}
+            api=Mock()
+            api.post.return_value={"uuid":self.uid}
+            original={"client_tax_code":None}
+            before=[{"gross_price":1399,"net_price":1137,"tax_price":262}]
+            after=[{"gross_price":400,"net_price":326,"tax_price":74}]
+            record={"invoice_rows":before,"indexed_correction_uuids":[]}
+            target={"invoice_rows":after}
+            client={"email":"integration@example.test"}
+            order={"displayFinancialStatus":"PARTIALLY_REFUNDED","netPaymentSet":bag("4.00"),
+                   "currentTotalPriceSet":bag("4.00")}
+            body={"corrective_invoice":{"services":[{"user_calculated":True}]}}
+            journal=Mock()
+            journal.reserve.return_value=str(uuid4())
+            with patch(__name__+".consumer_release",return_value=True),patch(__name__+".correction_plan",return_value=(body,target)),patch(__name__+".confirmed_correction_refund_date",return_value="2026-12-09"),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}),patch(__name__+".bind_correction"),patch(__name__+".verify_correction_readback"):
+                post_correction(api,journal,"123",0,record,original,order,client)
+            self.assertEqual(api.post.call_args.args[1]["corrective_invoice"]["paid_price"],-999)
+            self.assertEqual(target["refund_paid_date"],"2026-12-09")
+            api.set_correction_refund_amount.assert_not_called()
         def test_pending_refund_uses_actual_unsettled_balance(self):
             def bag(amount):
                 return {"shopMoney":{"amount":amount,"currencyCode":"PLN"}}
@@ -1031,7 +1065,7 @@ def self_test():
             with patch.dict(os.environ,{"UNIFIED_PILOT_ORDER_ID":"123","UNIFIED_FULL_RELEASE":"confirmed"}):
                 with self.assertRaises(Hold):
                     release_scope()
-        def correction_fixture(self):
+        def correction_fixture(self,prepaid_date=None):
             before={"key":"product:1","name":"TEST","tax_symbol":"23","quantity":1,
                     "unit_net_price":1000,"net_price":1000,"tax_price":230,"gross_price":1230,"flat_rate_tax_symbol":"5.5"}
             c={"email":"test@example.invalid","billingAddress":{"firstName":"Test","lastName":"One","address1":"A 1","zip":"00-001","city":"Warszawa"}}
@@ -1039,6 +1073,9 @@ def self_test():
             record={"invoice_uuid":original["uuid"],"invoice_number":original["number"],"invoice_rows":[before],
                     "shopify_rows":[before],"sale_ids":["sale1"],"shopify_updated_at":"2026-12-08T10:00:00Z","indexed_correction_uuids":[]}
             target=dict(record,invoice_rows=[],shopify_rows=[],sale_ids=["sale1","sale2"],recipient_digest=recipient_digest(c))
+            if prepaid_date:
+                target.update(correction_preserve_totals=True,refund_paid_date=prepaid_date,
+                              shipping_vat_roundings={})
             self.j.seed("123",record)
             op=self.j.reserve("123",0,"correction",target)
             doc={"uuid":self.uid,"number":"1/KOR/TEST","corrected_invoice_number":"1/TEST",
@@ -1072,6 +1109,22 @@ def self_test():
             self.assertEqual([x.args[0].rsplit("/",1)[-1] for x in api.post.call_args_list],
                              ["paid.json","deliver_via_email.json"])
             self.assertEqual(self.e.status(self.uid,"email"),"accepted")
+        def test_prepaid_correction_resumes_after_paid_response_is_lost(self):
+            day="2026-12-09"
+            op,original,record,target,doc,c=self.correction_fixture(prepaid_date=day)
+            bind_correction(self.j,op,self.uid)
+            self.e.mark(self.uid,"refund_paid","reserved")
+            doc.update(status="paid",paid_price=-1230,left_to_pay=0,paid_date=day)
+            zero={"shopMoney":{"amount":"0.00","currencyCode":"PLN"}}
+            order={"displayFinancialStatus":"REFUNDED","netPaymentSet":zero,"currentTotalPriceSet":zero}
+            index=({"1/TEST":[(self.uid,"1/KOR/TEST","1/TEST")]},{"1/KOR/TEST":[self.uid]})
+            api=Mock()
+            api.get.return_value=doc
+            with patch(__name__+".consumer_release",return_value=True),patch(__name__+".confirmed_correction_refund_date",return_value=day),patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",order,c,"business",pending_correction(self.j,"123")),"waiting_reconcile")
+            api.set_correction_refund_amount.assert_not_called()
+            api.post.assert_called_once()
+            self.assertTrue(api.post.call_args.args[0].endswith("/deliver_via_email.json"))
         def test_correction_draft_resume_without_duplicate(self):
             op,original,record,target,doc,c=self.correction_fixture()
             bind_correction(self.j,op,self.uid)
