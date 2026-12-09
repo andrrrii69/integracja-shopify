@@ -140,8 +140,11 @@ class API(ReadAPI):
         live_config()
         require(uid==SHIPPING_ROUNDING_UUID,"correction_draft_write_scope")
         path="/corrective_invoices/"+verified_uuid(uid)+".json"
-        response=self.session.put(BASE+path,json={"corrective_invoice":{"services":services}},
+        rows=[dict(row,group=int(row["group"])) for row in services]
+        response=self.session.put(BASE+path,json={"corrective_invoice":{"services":rows}},
                                   timeout=25,allow_redirects=False)
+        if response.status_code==422:
+            raise Hold(correction_draft_rejection(response))
         require(response.status_code in (200,204),"CORRECTION_DRAFT_PUT_HTTP_"+str(response.status_code))
 
     def set_correction_refund_amount(self,uid,amount):
@@ -151,6 +154,28 @@ class API(ReadAPI):
         response=self.session.put(BASE+path,json={"corrective_invoice":{"paid_price":amount}},
                                   timeout=25,allow_redirects=False)
         require(response.status_code in (200,204),"CORRECTION_REFUND_PUT_HTTP_"+str(response.status_code))
+
+def correction_draft_rejection(response):
+    """Report only a fixed validation code, never the API response or buyer data."""
+    try:
+        body=response.json()
+    except ValueError:
+        return "correction_draft_unreadable_validation"
+    errors=body.get("errors",{}) if isinstance(body,dict) else {}
+    summary=json.dumps(errors,ensure_ascii=False).casefold()
+    for code,terms in (
+        ("backward_correction",("backward_correction","złożonej deklaracji")),
+        ("flat_rate",("flat_rate","ryczałt")),
+        ("group",("group","grup")),
+        ("unit_net_price",("unit_net_price","cenę jednostkową","cena jednostkowa")),
+        ("status",("status","zatwierdzon","opłacon","wystawion")),
+        ("date",("invoice_date","sale_date","data","daty","datę")),
+        ("tax",("tax_symbol","tax_price","stawka vat")),
+        ("services",("services","pozycj")),
+    ):
+        if any(term in summary for term in terms):
+            return "correction_draft_validation_"+code
+    return "correction_draft_validation_unknown"
 
 class Effects:
     """Independent operation journal: accepted is NOT confirmed delivery.
@@ -488,10 +513,10 @@ def repair_shipping_rounding_draft(api,journal,effects,pending,record,original,o
         verify_correction_readback(doc,uid,marker,record,incorrect,original)
         services=plan(original,record["invoice_rows"],repaired["invoice_rows"])["corrective_invoice"]["services"]
         fresh_order(oid,order,client)
-        effects.once(uid,"shipping_vat_rounding",lambda:api.update_correction_draft_services(uid,services))
+        effects.once(uid,"shipping_vat_rounding_group_retry",lambda:api.update_correction_draft_services(uid,services))
         doc=api.get("/corrective_invoices/"+uid+".json")
-    require(doc.get("status")=="draft" and doc.get("paid_price")==0 and
-            doc.get("left_to_pay")==-10598,"shipping_rounding_readback_not_draft")
+    require(doc.get("status")=="draft" and doc.get("paid_price")==0,"shipping_rounding_readback_not_draft")
+    require(doc.get("left_to_pay")==-10598,"shipping_rounding_readback_balance_mismatch")
     verify_correction_readback(doc,uid,marker,record,repaired,original)
     # Only replace an expected, verified target. A timeout is recovered by
     # readback of that same UUID, never by creating a second correction.
@@ -746,7 +771,7 @@ def log_shipping_rounding(status,reason):
     print("SHIPPING ROUNDING",status,code,flush=True)
 
 def retry_shipping_rounding_review(db,journal):
-    migration="2026-12-09-shipping-rounding-bound-draft"
+    migration="2026-12-09-shipping-rounding-numeric-groups"
     if db.execute("SELECT 1 FROM unified_queue_migrations WHERE name=?",(migration,)).fetchone():
         return
     pending=pending_correction(journal,SHIPPING_ROUNDING_ORDER)
