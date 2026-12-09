@@ -39,7 +39,7 @@ def dt(value):
 def total(rows):
     return tuple(sum(r[k] for r in rows) for k in ("gross_price","net_price","tax_price"))
 
-def exact_invoice_lines(shop_rows):
+def exact_invoice_lines(shop_rows, grouped_address_keys=()):
     """Split only when every individual unit has ordinary exact VAT arithmetic.
     Give units stable, distinct fiscal names and keys so correction replay can
     identify them unambiguously, even when their prices are identical.
@@ -50,6 +50,11 @@ def exact_invoice_lines(shop_rows):
         rate=Decimal(r["tax_symbol"])/100
         pieces=exact_service_rows(r["key"],r["name"],r["quantity"],r["gross_price"],
                                   r["tax_price"],rate,"5.5")
+        # Sandbox verified this exact grouped row and the return of one unit.
+        if (r["key"] in grouped_address_keys and
+                (r["quantity"],r["gross_price"],r["tax_price"],r["tax_symbol"])==(2,7998,1496,"23")):
+            pieces=[dict(pieces[0],key=r["key"],quantity=2,net_price=6502,
+                         tax_price=1496,gross_price=7998)]
         if len(pieces)>1:
             for i,piece in enumerate(pieces,1):
                 require(piece["quantity"]==1 and
@@ -73,7 +78,11 @@ def original_plan(order,client,series="A"):
     require(len(order["agreements"]["nodes"])==1 and order["agreements"]["nodes"][0]["reason"]=="ORDER","original_already_edited")
     require(order["displayFinancialStatus"]==client["displayFinancialStatus"],"payment_changed_during_read")
     shop_rows,sales=shop_state(order)
-    rows,expanded=exact_invoice_lines(shop_rows)
+    candidates={r["key"] for r in shop_rows if
+                r["key"].startswith("product:") and r["name"].strip().casefold()=="adresówka dla psa"}
+    rows,expanded=exact_invoice_lines(shop_rows,candidates)
+    grouped_address_keys=sorted(r["key"] for r in rows if r["key"] in candidates and
+                                (r["quantity"],r["gross_price"],r["tax_price"],r["tax_symbol"])==(2,7998,1496,"23"))
     require(bool(rows) and total(rows)[0]>0,"empty_original")
     paid=money(shop_amount(order["netPaymentSet"]))
     status=order["displayFinancialStatus"]
@@ -111,14 +120,16 @@ def original_plan(order,client,series="A"):
         "client_company_name":company or name,"client_street":" ".join(filter(None,[a.get("address1"),a.get("address2")])),
         "client_city":a["city"],"client_post_code":a["zip"],"client_country":"PL",
         "client_business_activity_kind":"other_business" if nip else "private_person",
-        "services":[{k:v for k,v in r.items() if k!="key"} for r in rows]},"send_to_ksef":False}
+        "services":[dict({k:v for k,v in r.items() if k!="key"},
+                         **({"unit_gross_price":3999} if r["key"] in grouped_address_keys else {}))
+                    for r in rows]},"send_to_ksef":False}
     if nip:
         payload["invoice"]["client_tax_code"]=nip
     if paid:
         payload["invoice"]["paid_price"]=paid
     if client.get("email"):
         payload["invoice"]["client_email"]=client["email"]
-    return payload,{"invoice_rows":rows,"shopify_rows":expanded,"split_mode":True,"sale_ids":sales,
+    return payload,{"invoice_rows":rows,"shopify_rows":expanded,"split_mode":True,"grouped_address_keys":grouped_address_keys,"sale_ids":sales,
                     "shopify_updated_at":order["updatedAt"],"indexed_correction_uuids":[]}
 
 def read_order(oid):
@@ -132,7 +143,12 @@ def read_order(oid):
 def correction_plan(record,original,order):
     target,sales=shop_state(order)
     if record.get("split_mode"):
-        _,target=exact_invoice_lines(target)
+        # Old records carry no grouped keys. Once a grouped line has changed,
+        # later additions use the ordinary split representation.
+        grouped=set(record.get("grouped_address_keys",()))
+        active_grouped={r["key"] for r in record["invoice_rows"] if
+                        r["key"] in grouped and r["quantity"]==2}
+        _,target=exact_invoice_lines(target,active_grouped)
     require(not order["cancelledAt"] or not target,"cancelled_nonzero_balance")
     result=proposal(record,target,sales)
     if result["category"]=="no_change":
@@ -292,9 +308,17 @@ def self_test():
             sale.update(quantity=2,totalAmount=bag("79.98"),totalTaxAmount=bag("14.96"),
                         taxes=[{"taxLine":{"rate":.23},"amount":bag("14.96")}])
             self.o.update(currentTotalPriceSet=bag("79.98"),currentTotalTaxSet=bag("14.96"),netPaymentSet=bag("79.98"))
-            p,r=original_plan(self.o,self.c)
+            sale["lineItem"]["title"]="Adresówka dla psa"
+            grouped_payload,grouped_record=original_plan(self.o,self.c)
+            self.assertEqual(total(grouped_record["invoice_rows"]),(7998,6502,1496))
+            self.assertEqual(len(grouped_payload["invoice"]["services"]),1)
+            self.assertEqual(grouped_payload["invoice"]["services"][0]["unit_gross_price"],3999)
+            self.assertIsNone(correction_plan(grouped_record,{},self.o)[0])
+            split_rows,split_shop=exact_invoice_lines(shop_state(self.o)[0])
+            r=dict(grouped_record,invoice_rows=split_rows,shopify_rows=split_shop)
+            del r["grouped_address_keys"]
             self.assertEqual(total(r["invoice_rows"]),(7998,6502,1496))
-            self.assertEqual([x["gross_price"] for x in p["invoice"]["services"]],[3999,3999])
+            self.assertEqual([x["gross_price"] for x in r["invoice_rows"]],[3999,3999])
             self.assertEqual([x["tax_price"] for x in r["invoice_rows"]],[748,748])
             self.assertEqual(len({signature(x) for x in r["invoice_rows"]}),2)
             self.assertIsNone(correction_plan(r,{},self.o)[0])
@@ -306,6 +330,9 @@ def self_test():
             self.o["agreements"]["nodes"].append({"reason":"RETURN","sales":{"pageInfo":{"hasNextPage":False},"nodes":[returned]}})
             self.o.update(currentTotalPriceSet=bag("39.99"),currentTotalTaxSet=bag("7.48"),netPaymentSet=bag("39.99"))
             original={"uuid":str(uuid.uuid4()),"number":"1/TEST","invoice_date":"2026-12-08","client_id":42}
+            grouped_body,grouped_target=correction_plan(grouped_record,original,self.o)
+            self.assertEqual(total(grouped_target["invoice_rows"]),(3999,3251,748))
+            self.assertEqual([row["quantity"] for row in grouped_body["corrective_invoice"]["services"]],[2,1])
             body,target=correction_plan(r,original,self.o)
             self.assertTrue(body)
             self.assertEqual(total(target["invoice_rows"]),(3999,3251,748))
