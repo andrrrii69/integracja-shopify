@@ -9,14 +9,14 @@ import sys
 import argparse
 import hashlib
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from historical_invoice_check import identities
 from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter
 import requests
 import shopify_auth
-from corrections import ReviewRequired, money, shop_amount
+from corrections import ReviewRequired, money, plan, shop_amount
 from historical_baselines import NeedsReview, signature, replay_one
 from historical_balances_check import amounts
 from invoice_ledger import LedgerConflict, verified_uuid
@@ -135,6 +135,14 @@ class API(ReadAPI):
         response=self.session.post(BASE+path,json=body,timeout=25,allow_redirects=False)
         require(response.status_code in (200,201,202,204),"POST_HTTP_"+str(response.status_code))
         return response.json() if response.content.strip() else {}
+
+    def update_correction_draft_services(self,uid,services):
+        live_config()
+        require(uid==SHIPPING_ROUNDING_UUID,"correction_draft_write_scope")
+        path="/corrective_invoices/"+verified_uuid(uid)+".json"
+        response=self.session.put(BASE+path,json={"corrective_invoice":{"services":services}},
+                                  timeout=25,allow_redirects=False)
+        require(response.status_code in (200,204),"CORRECTION_DRAFT_PUT_HTTP_"+str(response.status_code))
 
     def set_correction_refund_amount(self,uid,amount):
         live_config()
@@ -419,6 +427,83 @@ def settle_correction_refund_readback(doc,day):
             doc.get("left_to_pay")==0 and doc.get("paid_date")==day,
             "correction_refund_paid_unverified")
 
+
+# The approved single-row shipping correction for Shopify #10092.
+SHIPPING_ROUNDING_ORDER="14019935273342"
+SHIPPING_ROUNDING_UUID="2471dada-39a0-46ca-b7ec-9410346b0303"
+SHIPPING_ROUNDING_OPERATION="a2236e3e-4029-48f1-ae64-a4e7dab2b05a"
+
+def rounded_shipping_target(target):
+    """Keep the received/refunded gross and round 23% VAT from the gross."""
+    rows=target["invoice_rows"]
+    require(len(rows)==1,"shipping_rounding_line_count")
+    row=rows[0]
+    require(row["key"].startswith("shipping:") and
+            (row["quantity"],row["net_price"],row["tax_price"],row["gross_price"],row["tax_symbol"])
+            ==(1,326,74,400,"23"),"shipping_rounding_unexpected_line")
+    rate=Decimal(row["tax_symbol"])
+    vat=int((Decimal(row["gross_price"])*rate/(100+rate)).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    net=row["gross_price"]-vat
+    require(vat==row["tax_price"]+1 and
+            int((Decimal(net)*rate/100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==vat,
+            "shipping_rounding_not_reproducible")
+    return dict(target,invoice_rows=[dict(row,unit_net_price=net,net_price=net,tax_price=vat)],
+                shipping_vat_rounding={"key":row["key"],"shopify_tax_price":row["tax_price"],
+                                       "invoice_tax_price":vat,"gross_price":row["gross_price"]})
+
+def repair_shipping_rounding_draft(api,journal,effects,pending,record,original,order,client,doc):
+    op,rev,kind,raw,uid=pending
+    oid=SHIPPING_ROUNDING_ORDER
+    marker="PSIELAPKI Shopify "+oid+" operation "+op
+    require(doc.get("number")=="6/KOR/12/2026" and original.get("number")=="369/11/2026"
+            and total(record["invoice_rows"])==(10998,8941,2057)
+            and not record["indexed_correction_uuids"],"shipping_rounding_wrong_original")
+    body,current=correction_plan(record,original,order)
+    require(body is not None,"shipping_rounding_no_correction")
+    rounded=rounded_shipping_target(current)
+    stored=json.loads(raw)
+    require(all(stored[k]==current[k] for k in ("shopify_rows","sale_ids")),
+            "shipping_rounding_order_changed")
+    if stored["invoice_rows"]==rounded["invoice_rows"]:
+        require(stored.get("shipping_vat_rounding")==rounded["shipping_vat_rounding"],
+                "shipping_rounding_missing_audit")
+        return stored,doc
+
+    require(stored["invoice_rows"]==current["invoice_rows"] and doc.get("status")=="draft"
+            and doc.get("paid_price")==0 and not doc.get("paid_date")
+            and doc.get("left_to_pay")==doc.get("gross_price")
+            and all(effects.status(uid,k) is None for k in ("email","refund_amount","refund_paid","ksef")),
+            "shipping_rounding_draft_changed")
+    require(money(shop_amount(order["netPaymentSet"]))==money(shop_amount(order["currentTotalPriceSet"]))==400 and
+            confirmed_correction_refund_date(oid,order,dict(doc,gross_price=-10598),set()) is not None,
+            "shipping_rounding_refund_unverified")
+
+    require(bool(invoice_identity(original)&order_identity(client)),"shipping_rounding_buyer_mismatch")
+    verified_recipient(doc,client,stored["recipient_digest"])
+    repaired=dict(stored,invoice_rows=rounded["invoice_rows"],shipping_vat_rounding=rounded["shipping_vat_rounding"])
+    if amounts(doc)!=(-10598,-8616,-1982):
+        # The only eligible old draft is the known 4.01 PLN shipping readback.
+        row=stored["invoice_rows"][0]
+        incorrect=dict(stored,invoice_rows=[dict(row,tax_price=75,gross_price=401)])
+        verify_correction_readback(doc,uid,marker,record,incorrect,original)
+        services=plan(original,record["invoice_rows"],repaired["invoice_rows"])["corrective_invoice"]["services"]
+        fresh_order(oid,order,client)
+        effects.once(uid,"shipping_vat_rounding",lambda:api.update_correction_draft_services(uid,services))
+        doc=api.get("/corrective_invoices/"+uid+".json")
+    require(doc.get("status")=="draft" and doc.get("paid_price")==0 and
+            doc.get("left_to_pay")==-10598,"shipping_rounding_readback_not_draft")
+    verify_correction_readback(doc,uid,marker,record,repaired,original)
+    # Only replace an expected, verified target. A timeout is recovered by
+    # readback of that same UUID, never by creating a second correction.
+    with journal.tx() as db:
+        require(db.execute("""UPDATE operations SET target=?
+            WHERE id=? AND order_id=? AND revision=? AND kind='correction'
+            AND status='reserved' AND remote_uuid=? AND target=?""",
+            (json.dumps(repaired,sort_keys=True),op,oid,rev,uid,raw)).rowcount==1,
+            "shipping_rounding_reservation_changed")
+    effects.mark(uid,"shipping_vat_rounding","confirmed")
+    return repaired,doc
+
 def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     op,rev,kind,raw,uid=pending
     require(kind=="correction" and bool(uid),"uncertain_document_operation")
@@ -442,9 +527,13 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
                {k:[u for u in v if u!=uid] for k,v in by_number.items() if any(u!=uid for u in v)})
     original=verify_effective(api,old_index,record)
     doc=api.get(path)
-    verify_correction_readback(doc,uid,marker,record,target,original)
     consumer_guard(client,doc)
     require(history[uid]==(number(doc["number"]),n),"correction_index_identity")
+    shipping_rounding=consumer_release() and (oid,op,uid)==(
+        SHIPPING_ROUNDING_ORDER,SHIPPING_ROUNDING_OPERATION,SHIPPING_ROUNDING_UUID)
+    if shipping_rounding:
+        target,doc=repair_shipping_rounding_draft(api,journal,effects,pending,record,original,order,client,doc)
+    verify_correction_readback(doc,uid,marker,record,target,original)
     email=effects.status(uid,"email")
     require(email!="reserved","email_uncertain")
     emailed=email in ("accepted","confirmed")
@@ -461,6 +550,8 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
         _,current=correction_plan(record,original,order)
+        if shipping_rounding:
+            current=rounded_shipping_target(current)
         require(all(current[k]==target[k] for k in ("invoice_rows","shopify_rows","sale_ids")),"order_changed_during_correction")
         require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
         verified_recipient(doc,client,target["recipient_digest"])
@@ -664,6 +755,14 @@ def batch():
         db.commit()
         retry_exact_split_review(db)
         retry_order_change_reviews(db)
+        if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
+                      ("2026-12-09-shipping-rounding-10092",time.time())).rowcount:
+            db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
+                reason='shipping_rounding_draft_recheck'
+                WHERE order_id=? AND status='review'
+                AND reason IN ('Hold:correction_readback','Hold:correction_amount')""",
+                (SHIPPING_ROUNDING_ORDER,))
+        db.commit()
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -756,6 +855,45 @@ def self_test():
             verify.assert_called_once_with(paid)
             self.assertEqual(settle_correction_refund(api,self.e,self.uid,paid,day,verify),paid)
             self.assertEqual(api.post.call_count,1)
+        def test_shipping_rounding_repairs_the_same_draft_and_recovers_after_timeout(self):
+            oid=SHIPPING_ROUNDING_ORDER
+            product={"key":"product:1","name":"Smycz","tax_symbol":"23","flat_rate_tax_symbol":"5.5",
+                     "quantity":1,"unit_net_price":7804,"net_price":7804,"tax_price":1795,"gross_price":9599}
+            shipping=dict(product,key="shipping:1",name="Wysyłka",unit_net_price=1137,
+                          net_price=1137,tax_price=262,gross_price=1399)
+            original={"uuid":str(uuid4()),"number":"369/11/2026","invoice_date":"2026-11-23","client_id":42}
+            record={"invoice_uuid":original["uuid"],"invoice_number":original["number"],
+                    "invoice_rows":[product,shipping],"indexed_correction_uuids":[]}
+            expected=dict(shipping,unit_net_price=326,net_price=326,tax_price=74,gross_price=400)
+            target=dict(record,invoice_rows=[expected],shopify_rows=[expected],sale_ids=["sale"],
+                        recipient_digest="test")
+            self.j.seed(oid,record)
+            op=self.j.reserve(oid,0,"correction",target)
+            bind_correction(self.j,op,self.uid)
+            pending=pending_correction(self.j,oid)
+            bag={"shopMoney":{"amount":"4.00","currencyCode":"PLN"}}
+            order={"currentTotalPriceSet":bag,"netPaymentSet":bag}
+            def draft(row):
+                services=plan(original,[product,shipping],[row])["corrective_invoice"]["services"]
+                return {"uuid":self.uid,"notes":"PSIELAPKI Shopify "+oid+" operation "+op,
+                        "number":"6/KOR/12/2026","corrected_invoice_number":original["number"],
+                        "client_id":42,"currency":"PLN","status":"draft","paid_price":0,"paid_date":None,
+                        "left_to_pay":row["gross_price"]-10998,"gross_price":row["gross_price"]-10998,
+                        "net_price":row["net_price"]-8941,"tax_price":row["tax_price"]-2057,"services":services}
+            incorrect=draft(dict(expected,tax_price=75,gross_price=401))
+            correct=draft(dict(expected,unit_net_price=325,net_price=325,tax_price=75))
+            api=Mock()
+            api.update_correction_draft_services.side_effect=requests.Timeout()
+            with patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".confirmed_correction_refund_date",return_value="2026-12-09"),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}),patch(__name__+".verified_recipient"):
+                with self.assertRaises(requests.Timeout):
+                    repair_shipping_rounding_draft(api,self.j,self.e,pending,record,original,order,{},incorrect)
+                repaired,doc=repair_shipping_rounding_draft(api,self.j,Effects(self.j),pending,record,original,order,{},correct)
+            self.assertEqual(total(repaired["invoice_rows"]),(400,325,75))
+            self.assertEqual(repaired["shipping_vat_rounding"]["shopify_tax_price"],74)
+            self.assertEqual(amounts(doc),(-10598,-8616,-1982))
+            self.assertEqual(json.loads(pending_correction(self.j,oid)[3]),repaired)
+            api.update_correction_draft_services.assert_called_once_with(self.uid,correct["services"])
+            api.post.assert_not_called()
         def test_refund_settlement_sets_amount_before_paid_status(self):
             api=Mock()
             day="2026-12-09"
