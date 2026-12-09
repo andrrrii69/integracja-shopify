@@ -116,10 +116,18 @@ class API(ReadAPI):
         require(path in ("/invoices.json","/corrective_invoices.json") or
             any(path.startswith(prefix) and path.endswith(suffix) for prefix,suffix in (
               ("/async/invoices/","/paid.json"),("/invoices/","/deliver_via_email.json"),
-              ("/corrective_invoices/","/deliver_via_email.json"),("/ksef2/documents/","/send.json"))),"write_path")
+              ("/corrective_invoices/","/deliver_via_email.json"),("/corrective_invoices/","/paid.json"),("/ksef2/documents/","/send.json"))),"write_path")
         response=self.session.post(BASE+path,json=body,timeout=25,allow_redirects=False)
         require(response.status_code in (200,201,202,204),"POST_HTTP_"+str(response.status_code))
         return response.json() if response.content.strip() else {}
+
+    def set_correction_refund_amount(self,uid,amount):
+        live_config()
+        require(type(amount) is int and amount<0,"invalid_correction_refund_amount")
+        path="/corrective_invoices/"+verified_uuid(uid)+".json"
+        response=self.session.put(BASE+path,json={"corrective_invoice":{"paid_price":amount}},
+                                  timeout=25,allow_redirects=False)
+        require(response.status_code in (200,204),"CORRECTION_REFUND_PUT_HTTP_"+str(response.status_code))
 
 class Effects:
     """Independent operation journal: accepted is NOT confirmed delivery.
@@ -150,7 +158,7 @@ class Effects:
 
 PAY_QUERY="""query InvoicePayment($id:ID!) {
  order(id:$id) { id updatedAt transactions(first:100) {
-   kind status processedAt amountSet { shopMoney { amount currencyCode } }
+   kind status gateway processedAt amountSet { shopMoney { amount currencyCode } }
  } }
 }"""
 def payment_date(oid,order):
@@ -340,6 +348,57 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
     verify_correction_readback(doc,uid,marker,record,target,original)
     return uid,doc,target["recipient_digest"]
 
+def confirmed_correction_refund_date(oid,order,doc,prior):
+    # Attribute only the first correction to one successful PayU refund.
+    # Multiple or earlier refunds need an explicit transaction-to-correction mapping.
+    if prior or order["displayFinancialStatus"] not in ("REFUNDED","PARTIALLY_REFUNDED"):
+        return None
+    data=shopify_auth.graphql(PAY_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
+    require(data and data["id"]==order["id"] and data["updatedAt"]==order["updatedAt"],
+            "order_changed_before_write")
+    tx=data["transactions"]
+    require(len(tx)<100,"transaction_limit")
+    refunds=[r for r in tx if r["kind"]=="REFUND" and r["status"]!="FAILURE"]
+    if len(refunds)!=1:
+        return None
+    refund=refunds[0]
+    if (refund["status"]!="SUCCESS" or "payu" not in (refund.get("gateway") or "").casefold()
+            or not refund.get("processedAt") or
+            money(shop_amount(refund["amountSet"]))!=-doc["gross_price"]):
+        return None
+    day=dt(refund["processedAt"]).astimezone(ZONE).date().isoformat()
+    issue=doc.get("invoice_date") or doc.get("issue_date")
+    return day if issue and day>=issue else None
+
+def settle_correction_refund(api,effects,uid,doc,day,verify):
+    path="/corrective_invoices/"+uid+".json"
+    gross=doc["gross_price"]
+    expected=("paid",gross,0,day)
+    def state(row):
+        return tuple(row.get(k) for k in ("status","paid_price","left_to_pay","paid_date"))
+    def refresh():
+        row=api.get(path)
+        verify(row)
+        return row
+    if state(doc)!=expected:
+        require(not doc.get("paid_date") or doc["paid_date"]==day,"correction_refund_date_conflict")
+        if (doc.get("paid_price"),doc.get("left_to_pay"))!=(gross,0):
+            require(doc.get("status") in STATUSES and doc.get("paid_price")==0 and
+                    doc.get("left_to_pay")==gross,"correction_refund_balance_conflict")
+            effects.once(uid,"refund_amount",lambda:api.set_correction_refund_amount(uid,gross))
+            doc=refresh()
+        require((doc.get("paid_price"),doc.get("left_to_pay"))==(gross,0),
+                "correction_refund_amount_unverified")
+        if state(doc)!=expected:
+            require(doc.get("status")=="draft","correction_refund_unexpected_status")
+            effects.once(uid,"refund_paid",lambda:api.post(path.removesuffix(".json")+"/paid.json",
+                                                           {"paid_date":day}))
+            doc=refresh()
+        require(state(doc)==expected,"correction_refund_paid_unverified")
+    effects.mark(uid,"refund_amount","confirmed")
+    effects.mark(uid,"refund_paid","confirmed")
+    return doc
+
 def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     op,rev,kind,raw,uid=pending
     require(kind=="correction" and bool(uid),"uncertain_document_operation")
@@ -389,8 +448,19 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         require(effects.status(uid,"ksef")=="confirmed","ksef_not_confirmed")
     doc=api.get(path)
     verify_correction_readback(doc,uid,marker,record,target,original)
-    if doc["status"]=="draft":
+    settlement_started=effects.status(uid,"refund_amount") is not None
+    if doc["status"]=="draft" and not settlement_started:
         return "waiting_correction_finalization"
+    if (consumer_release() and doc["gross_price"]<0 and
+            (settlement_started or order["displayFinancialStatus"] in ("REFUNDED","PARTIALLY_REFUNDED"))):
+        require(money(shop_amount(order["netPaymentSet"]))==total(target["invoice_rows"])[0] and
+                money(shop_amount(order["currentTotalPriceSet"]))==total(target["invoice_rows"])[0],
+                "correction_refund_order_balance_changed")
+        day=confirmed_correction_refund_date(oid,order,doc,prior)
+        require(day is not None,"correction_refund_requires_verified_transaction")
+        fresh_order(oid,order,client)
+        doc=settle_correction_refund(api,effects,uid,doc,day,
+            lambda row:verify_correction_readback(row,uid,marker,record,target,original))
     final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
     verify_effective(api,correction_index(api),final)
     # The remote UUID remains bound to this exact operation across restarts.
@@ -641,6 +711,38 @@ def self_test():
                 retry_order_change_reviews(db)
                 self.assertEqual(db.execute("SELECT status,checked_at FROM unified_event_results ORDER BY rowid").fetchall(),
                                  [("waiting",1),("waiting",2),("review",3),("review",4),("complete",5)])
+        def test_refund_settlement_resumes_from_verified_draft_without_repeat_put(self):
+            api=Mock()
+            day="2026-12-09"
+            draft={"status":"draft","gross_price":-3999,"paid_price":-3999,"left_to_pay":0,"paid_date":None}
+            paid=dict(draft,status="paid",paid_date=day)
+            self.e.mark(self.uid,"refund_amount","reserved")
+            api.get.return_value=paid
+            verify=Mock()
+            self.assertEqual(settle_correction_refund(api,self.e,self.uid,draft,day,verify),paid)
+            api.set_correction_refund_amount.assert_not_called()
+            api.post.assert_called_once_with("/corrective_invoices/"+self.uid+"/paid.json",{"paid_date":day})
+            verify.assert_called_once_with(paid)
+            self.assertEqual(settle_correction_refund(api,self.e,self.uid,paid,day,verify),paid)
+            self.assertEqual(api.post.call_count,1)
+        def test_refund_settlement_sets_amount_before_paid_status(self):
+            api=Mock()
+            day="2026-12-09"
+            unsettled={"status":"sent","gross_price":-3999,"paid_price":0,"left_to_pay":-3999,"paid_date":None}
+            draft=dict(unsettled,status="draft",paid_price=-3999,left_to_pay=0)
+            paid=dict(draft,status="paid",paid_date=day)
+            api.get.side_effect=[draft,paid]
+            self.assertEqual(settle_correction_refund(api,self.e,self.uid,unsettled,day,Mock()),paid)
+            self.assertEqual([x[0] for x in api.mock_calls],["set_correction_refund_amount","get","post","get"])
+        def test_refund_date_requires_one_matching_payu_transaction(self):
+            order={"id":"gid://shopify/Order/123","updatedAt":"snapshot","displayFinancialStatus":"PARTIALLY_REFUNDED"}
+            tx={"kind":"REFUND","status":"SUCCESS","gateway":"PayU","processedAt":"2026-12-09T10:00:00Z",
+                "amountSet":{"shopMoney":{"amount":"39.99","currencyCode":"PLN"}}}
+            doc={"gross_price":-3999,"invoice_date":"2026-12-09"}
+            with patch.object(shopify_auth,"graphql",return_value={"order":dict(order,transactions=[tx])}):
+                self.assertEqual(confirmed_correction_refund_date("123",order,doc,set()),"2026-12-09")
+                self.assertIsNone(confirmed_correction_refund_date("123",order,doc,{"prior"}))
+                self.assertIsNone(confirmed_correction_refund_date("123",order,dict(doc,gross_price=-4000),set()))
         def test_effect_once(self):
             fn=Mock()
             self.assertEqual(self.e.once(self.uid,"email",fn),"accepted")
