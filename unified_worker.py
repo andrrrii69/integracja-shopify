@@ -44,27 +44,29 @@ def release_scope():
 def consumer_release():
     return os.getenv("UNIFIED_RELEASE_PROFILE")=="paid-consumer" and os.getenv("UNIFIED_FULL_RELEASE")=="confirmed"
 
-# Owner confirmed a personal invoice for this order and billing-company value.
-PERSONAL_INVOICE_ORDER="14128970203518"
-PERSONAL_INVOICE_COMPANY_HASH="808c3a14020d0e0eede3c1a2cd81a9f88a443147da4f92ae50e9009853fcdcf3"
+NIP_KEYS={"nip","tax_id","taxid","vat_id","vatid","vat_number"}
+
+def has_order_tax_id(client):
+    attrs=client.get("customAttributes") or []
+    company=(client.get("billingAddress") or {}).get("company") or ""
+    return (any(str(a.get("key") or "").strip().casefold() in NIP_KEYS and
+                str(a.get("value") or "").strip() for a in attrs)
+            or len(re.sub(r"\D","",company))==10
+            or bool(re.search(r"\b(?:NIP|VAT(?:[ _-]?ID)?)\b\s*[:=]?\s*(?:PL\s*)?\d",company,re.IGNORECASE)))
 
 def read_order(oid):
     order,client=fetch_order_snapshot(oid)
-    if oid==PERSONAL_INVOICE_ORDER:
-        address=client.get("billingAddress") or {}
-        company=address.get("company") or ""
-        if hashlib.sha256(company.encode()).hexdigest()==PERSONAL_INVOICE_COMPANY_HASH:
-            client=dict(client,billingAddress=dict(address,company=""))
+    address=client.get("billingAddress") or {}
+    if consumer_release() and address.get("company") and not has_order_tax_id(client):
+        client=dict(client,billingAddress=dict(address,company=""))
     return order,client
 
 def consumer_guard(client,doc=None):
     if not consumer_release():
         return
-    attrs=client.get("customAttributes") or []
-    nipkeys={"nip","tax_id","taxid","vat_id","vatid","vat_number"}
     require(not (client.get("billingAddress") or {}).get("company") and
-            not any(str(a.get("key") or "").strip().casefold() in nipkeys and str(a.get("value") or "").strip() for a in attrs) and
-            not (doc or {}).get("client_tax_code"),"business_document_manual_review")
+            not has_order_tax_id(client) and not (doc or {}).get("client_tax_code"),
+            "business_document_manual_review")
 
 def production_key():
     # The separate production credential was verified during the pilot.
@@ -662,13 +664,6 @@ def batch():
         db.commit()
         retry_exact_split_review(db)
         retry_order_change_reviews(db)
-        if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
-                      ("personal-invoice-10499",time.time())).rowcount:
-            db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
-                reason='personal_invoice_confirmed'
-                WHERE order_id=? AND status='review'
-                AND reason='Hold:business_document_manual_review'""",(PERSONAL_INVOICE_ORDER,))
-        db.commit()
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -877,6 +872,23 @@ def self_test():
                 with patch.dict(os.environ,{"INFAKT_PRODUCTION_API_KEY":""}):
                     with self.assertRaises(Hold):
                         production_key()
+        def test_company_without_nip_uses_personal_buyer(self):
+            order={"id":"gid://shopify/Order/123"}
+            client={"billingAddress":{"company":"Test Studio","firstName":"Test","lastName":"Buyer"}}
+            with patch(__name__+".consumer_release",return_value=True),patch(__name__+".fetch_order_snapshot",return_value=(order,client)):
+                _,normalized=read_order("123")
+                self.assertEqual(normalized["billingAddress"]["company"],"")
+                self.assertEqual(client["billingAddress"]["company"],"Test Studio")
+                consumer_guard(normalized)
+                for with_nip in (
+                    dict(client,customAttributes=[{"key":"NIP","value":"1234563218"}]),
+                    {"billingAddress":{"company":"Test Studio NIP: 123-456-32-18"}},
+                    {"billingAddress":{"company":"Test Studio NIP: 123"}}):
+                    with patch(__name__+".fetch_order_snapshot",return_value=(order,with_nip)):
+                        _,normalized=read_order("123")
+                        self.assertEqual(normalized,with_nip)
+                        with self.assertRaisesRegex(Hold,"business_document_manual_review"):
+                            consumer_guard(normalized)
         def test_consumer_release_guard(self):
             with patch.dict(os.environ,{"UNIFIED_RELEASE_PROFILE":"paid-consumer","UNIFIED_FULL_RELEASE":"confirmed"}):
                 self.assertTrue(consumer_release())
