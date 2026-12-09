@@ -399,7 +399,51 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     # changes that arrived while this correction was being finalized.
     return "waiting_reconcile"
 
+# Explicit owner-approved exception: this order was fully refunded in PayU,
+# but Shopify retains PLN 5 in its sales ledger. Never write another fiscal
+# document or send another email for it automatically. Any changed state holds.
+MANUAL_REFUND_OID="14017659404670"
+MANUAL_REFUND_INVOICE="bf92b84b-e21e-4566-8e6f-482b2e32d205"
+MANUAL_REFUND_CORRECTION="5018163a-d25d-46b3-9225-45fe90c722b7"
+MANUAL_REFUND_DONE="manual_full_refund_verified"
+
+def manual_refund_exception(api,journal,order,client):
+    require(order["id"]==client["id"]=="gid://shopify/Order/"+MANUAL_REFUND_OID,
+            "manual_refund_wrong_order")
+    require(order["displayFinancialStatus"]==client["displayFinancialStatus"]=="REFUNDED" and
+            money(shop_amount(order["netPaymentSet"]))==0 and
+            money(shop_amount(order["currentTotalPriceSet"]))==500 and
+            money(shop_amount(order["currentTotalTaxSet"]))==93,
+            "manual_refund_order_changed")
+    require(pending_correction(journal,MANUAL_REFUND_OID) is None,
+            "manual_refund_pending_operation")
+    original=api.get("/invoices/"+MANUAL_REFUND_INVOICE+".json")
+    doc=api.get("/corrective_invoices/"+MANUAL_REFUND_CORRECTION+".json")
+    require(original.get("uuid")==MANUAL_REFUND_INVOICE and original.get("number")=="352/11/2026" and
+            amounts(original)==(11997,9754,2243) and not original.get("client_tax_code") and
+            bool(invoice_identity(original)&order_identity(client)), "manual_refund_original_mismatch")
+    require(doc.get("uuid")==MANUAL_REFUND_CORRECTION and doc.get("number")=="3/KOR/12/2026" and
+            doc.get("corrected_invoice_number")=="352/11/2026" and
+            doc.get("client_id")==original.get("client_id") and not doc.get("client_tax_code") and
+            doc.get("currency")=="PLN" and amounts(doc)==(-11997,-9754,-2243) and
+            all(str(r.get("flat_rate_tax_symbol"))=="5.5" for r in doc["services"]),
+            "manual_refund_correction_mismatch")
+    index=correction_index(api)
+    require(set(history_for(index,number(original["number"])))=={MANUAL_REFUND_CORRECTION},
+            "manual_refund_history_changed")
+    if doc.get("status")=="draft":
+        return "waiting_manual_correction_finalization"
+    require(doc.get("status")=="sent","manual_refund_send_not_verified")
+    # Verify the full fiscal chain now nets to zero. Do not seed a false
+    # Shopify baseline or change any other orders' reconciliation rules.
+    verify_effective(api,index,{"invoice_uuid":MANUAL_REFUND_INVOICE,
+          "invoice_number":"352/11/2026","invoice_rows":[],
+          "indexed_correction_uuids":[MANUAL_REFUND_CORRECTION]})
+    return MANUAL_REFUND_DONE
+
 def process_order(api,journal,effects,oid,order,client,records,links,cut,policy):
+    if oid==MANUAL_REFUND_OID:
+        return manual_refund_exception(api,journal,order,client)
     consumer_guard(client)
     state=journal.state(oid)
     pending=pending_correction(journal,oid)
@@ -493,9 +537,10 @@ def batch():
         db.commit()
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
-          WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?))
+          WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
+            OR (e.order_id=? AND r.status='review' AND r.reason NOT LIKE '%manual_refund_%'))
             AND (? IS NULL OR e.order_id=?)
-          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 3""",(time.time()-60,pilot,pilot)).fetchall()
+          ORDER BY COALESCE(r.checked_at,0),e.rowid LIMIT 3""",(time.time()-60,MANUAL_REFUND_OID,pilot,pilot)).fetchall()
         groups={}
         for topic,eid,oid in events:
             groups.setdefault(oid,[]).append((topic,eid))
@@ -504,7 +549,7 @@ def batch():
             try:
                 order,client=read_order(oid)
                 reason=process_order(api,journal,effects,oid,order,client,records,links,cut,os.environ["UNIFIED_KSEF_POLICY"])
-                status="complete" if reason=="complete" else "waiting"
+                status="complete" if reason in ("complete",MANUAL_REFUND_DONE) else "waiting"
             except (Hold,NeedsReview,ReviewRequired,FiscalReview,LedgerConflict) as exc:
                 reason=type(exc).__name__+":"+str(exc)
             except (requests.RequestException,RuntimeError,sqlite3.Error,KeyError,ValueError,TypeError) as exc:
@@ -527,6 +572,20 @@ def self_test():
             self.j=Journal(str(Path(self.tmp.name)/"j.sqlite"))
             self.e=Effects(self.j)
             self.uid=str(uuid4())
+        def test_manual_exception_never_posts(self):
+            api=Mock()
+            with patch(__name__+".manual_refund_exception",return_value=MANUAL_REFUND_DONE) as check:
+                self.assertEqual(process_order(api,self.j,self.e,MANUAL_REFUND_OID,{}, {},{}, {},None,"business"),MANUAL_REFUND_DONE)
+                check.assert_called_once()
+            api.post.assert_not_called()
+        def test_manual_exception_changed_balance_holds(self):
+            api=Mock()
+            gid="gid://shopify/Order/"+MANUAL_REFUND_OID
+            o={"id":gid,"displayFinancialStatus":"REFUNDED","netPaymentSet":{"shopMoney":{"amount":"0","currencyCode":"PLN"}},
+               "currentTotalPriceSet":{"shopMoney":{"amount":"6","currencyCode":"PLN"}}}
+            with self.assertRaisesRegex(Hold,"manual_refund_order_changed"):
+                manual_refund_exception(api,self.j,o,{"id":gid,"displayFinancialStatus":"REFUNDED"})
+            api.post.assert_not_called()
         def test_effect_once(self):
             fn=Mock()
             self.assertEqual(self.e.once(self.uid,"email",fn),"accepted")
