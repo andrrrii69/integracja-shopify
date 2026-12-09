@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from collections import Counter
@@ -39,21 +39,42 @@ def dt(value):
 def total(rows):
     return tuple(sum(r[k] for r in rows) for k in ("gross_price","net_price","tax_price"))
 
+def exact_invoice_lines(shop_rows):
+    """Split only when every individual unit has ordinary exact VAT arithmetic.
+    Give units stable, distinct fiscal names and keys so correction replay can
+    identify them unambiguously, even when their prices are identical.
+    """
+    rows=[]
+    expanded=[]
+    for r in shop_rows:
+        rate=Decimal(r["tax_symbol"])/100
+        pieces=exact_service_rows(r["key"],r["name"],r["quantity"],r["gross_price"],
+                                  r["tax_price"],rate,"5.5")
+        if len(pieces)>1:
+            for i,piece in enumerate(pieces,1):
+                require(piece["quantity"]==1 and
+                        int((Decimal(piece["net_price"])*rate).quantize(Decimal("1"),rounding=ROUND_HALF_UP))==piece["tax_price"],
+                        "split_unit_vat_requires_review")
+                piece["name"]=r["name"]+" (szt. "+str(i)+")"
+                require(len(piece["name"])<=255,"split_line_name_requires_review")
+        for piece in pieces:
+            rows.append(piece)
+            expanded.append({k:piece[k] for k in ("key","name","quantity","gross_price","tax_price","tax_symbol")})
+    canonical(rows)
+    require(len({signature(r) for r in rows})==len(rows),"indistinguishable_invoice_lines")
+    require(sum(r["gross_price"] for r in shop_rows)==sum(r["gross_price"] for r in rows) and
+            sum(r["tax_price"] for r in shop_rows)==sum(r["tax_price"] for r in rows) and
+            sum(r["quantity"] for r in shop_rows)==sum(r["quantity"] for r in rows),"split_totals_mismatch")
+    return sorted(rows,key=lambda r:r["key"]),sorted(expanded,key=lambda r:r["key"])
+
 def original_plan(order,client,series="A"):
     require(order["id"]==client["id"] and order["updatedAt"]==client["updatedAt"],"order_changed_during_read")
     require(not client["test"] and not order["cancelledAt"] and not client["cancelledAt"],"test_or_cancelled")
     require(len(order["agreements"]["nodes"])==1 and order["agreements"]["nodes"][0]["reason"]=="ORDER","original_already_edited")
     require(order["displayFinancialStatus"]==client["displayFinancialStatus"],"payment_changed_during_read")
     shop_rows,sales=shop_state(order)
-    rows=[]
-    for r in shop_rows:
-        pieces=exact_service_rows(r["key"],r["name"],r["quantity"],r["gross_price"],r["tax_price"],
-                                  Decimal(r["tax_symbol"])/100,"5.5")
-        require(len(pieces)==1,"split_original_line_requires_review")
-        rows.extend(pieces)
-    canonical(rows)
+    rows,expanded=exact_invoice_lines(shop_rows)
     require(bool(rows) and total(rows)[0]>0,"empty_original")
-    require(len({signature(r) for r in rows})==len(rows),"indistinguishable_invoice_lines")
     paid=money(shop_amount(order["netPaymentSet"]))
     status=order["displayFinancialStatus"]
     require(status in ("PAID","PENDING","AUTHORIZED","PARTIALLY_PAID"),"unsupported_payment_status")
@@ -97,7 +118,7 @@ def original_plan(order,client,series="A"):
         payload["invoice"]["paid_price"]=paid
     if client.get("email"):
         payload["invoice"]["client_email"]=client["email"]
-    return payload,{"invoice_rows":rows,"shopify_rows":shop_rows,"sale_ids":sales,
+    return payload,{"invoice_rows":rows,"shopify_rows":expanded,"split_mode":True,"sale_ids":sales,
                     "shopify_updated_at":order["updatedAt"],"indexed_correction_uuids":[]}
 
 def read_order(oid):
@@ -110,6 +131,8 @@ def read_order(oid):
 
 def correction_plan(record,original,order):
     target,sales=shop_state(order)
+    if record.get("split_mode"):
+        _,target=exact_invoice_lines(target)
     require(not order["cancelledAt"] or not target,"cancelled_nonzero_balance")
     result=proposal(record,target,sales)
     if result["category"]=="no_change":
@@ -264,6 +287,37 @@ def self_test():
             self.assertEqual(self.p["invoice"]["sale_date"],"2026-12-08")
             self.assertEqual(self.p["invoice"]["payment_date"],"2026-12-08")
             self.assertFalse(self.p["send_to_ksef"])
+        def test_exact_split_two_units(self):
+            sale=self.o["agreements"]["nodes"][0]["sales"]["nodes"][0]
+            sale.update(quantity=2,totalAmount=bag("79.98"),totalTaxAmount=bag("14.96"),
+                        taxes=[{"taxLine":{"rate":.23},"amount":bag("14.96")}])
+            self.o.update(currentTotalPriceSet=bag("79.98"),currentTotalTaxSet=bag("14.96"),netPaymentSet=bag("79.98"))
+            p,r=original_plan(self.o,self.c)
+            self.assertEqual(total(r["invoice_rows"]),(7998,6502,1496))
+            self.assertEqual([x["gross_price"] for x in p["invoice"]["services"]],[3999,3999])
+            self.assertEqual([x["tax_price"] for x in r["invoice_rows"]],[748,748])
+            self.assertEqual(len({signature(x) for x in r["invoice_rows"]}),2)
+            self.assertIsNone(correction_plan(r,{},self.o)[0])
+            # Return one of the two items; the resulting invoice state is one exact unit.
+            import copy
+            returned=copy.deepcopy(sale)
+            returned.update(id="sale2",actionType="RETURN",quantity=-1,totalAmount=bag("-39.99"),
+                            totalTaxAmount=bag("-7.48"),taxes=[{"taxLine":{"rate":.23},"amount":bag("-7.48")}])
+            self.o["agreements"]["nodes"].append({"reason":"RETURN","sales":{"pageInfo":{"hasNextPage":False},"nodes":[returned]}})
+            self.o.update(currentTotalPriceSet=bag("39.99"),currentTotalTaxSet=bag("7.48"),netPaymentSet=bag("39.99"))
+            original={"uuid":str(uuid.uuid4()),"number":"1/TEST","invoice_date":"2026-12-08","client_id":42}
+            body,target=correction_plan(r,original,self.o)
+            self.assertTrue(body)
+            self.assertEqual(total(target["invoice_rows"]),(3999,3251,748))
+            self.assertEqual(target["invoice_rows"][0]["quantity"],1)
+            from historical_baselines import replay_one
+            services=body["corrective_invoice"]["services"]
+            replayed=replay_one(r["invoice_rows"],{"services":services,"gross_price":-3999,"net_price":-3251,"tax_price":-748})
+            self.assertEqual(Counter(map(signature,replayed)),Counter(map(signature,target["invoice_rows"])))
+        def test_unsafe_split_vat_blocked(self):
+            row={"key":"product:1","name":"TEST","quantity":2,"gross_price":7998,"tax_price":1494,"tax_symbol":"23"}
+            with self.assertRaisesRegex(NeedsReview,"split_unit_vat_requires_review"):
+                exact_invoice_lines([row])
         def test_changed_order(self):
             self.c["updatedAt"]="2026-12-08T10:01:00Z"
             with self.assertRaises(NeedsReview):
