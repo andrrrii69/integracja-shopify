@@ -20,7 +20,7 @@ from corrections import ReviewRequired, money, shop_amount
 from historical_baselines import NeedsReview, signature, replay_one
 from historical_balances_check import amounts
 from invoice_ledger import LedgerConflict, verified_uuid
-from unified_documents import Journal, read_order, original_plan, correction_plan, verify_original, total, dt, ZONE
+from unified_documents import Journal, read_order as fetch_order_snapshot, original_plan, correction_plan, verify_original, total, dt, ZONE
 from fiscal_guard import ReadAPI, correction_index, verify_effective, FiscalReview, history_for, STATUSES
 from historical_corrections_check import number
 from staged_registry import load
@@ -43,6 +43,19 @@ def release_scope():
 
 def consumer_release():
     return os.getenv("UNIFIED_RELEASE_PROFILE")=="paid-consumer" and os.getenv("UNIFIED_FULL_RELEASE")=="confirmed"
+
+# Owner confirmed a personal invoice for this order and billing-company value.
+PERSONAL_INVOICE_ORDER="14128970203518"
+PERSONAL_INVOICE_COMPANY_HASH="808c3a14020d0e0eede3c1a2cd81a9f88a443147da4f92ae50e9009853fcdcf3"
+
+def read_order(oid):
+    order,client=fetch_order_snapshot(oid)
+    if oid==PERSONAL_INVOICE_ORDER:
+        address=client.get("billingAddress") or {}
+        company=address.get("company") or ""
+        if hashlib.sha256(company.encode()).hexdigest()==PERSONAL_INVOICE_COMPANY_HASH:
+            client=dict(client,billingAddress=dict(address,company=""))
+    return order,client
 
 def consumer_guard(client,doc=None):
     if not consumer_release():
@@ -649,6 +662,13 @@ def batch():
         db.commit()
         retry_exact_split_review(db)
         retry_order_change_reviews(db)
+        if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
+                      ("personal-invoice-10499",time.time())).rowcount:
+            db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
+                reason='personal_invoice_confirmed'
+                WHERE order_id=? AND status='review'
+                AND reason='Hold:business_document_manual_review'""",(PERSONAL_INVOICE_ORDER,))
+        db.commit()
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
