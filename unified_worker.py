@@ -786,13 +786,14 @@ def self_test():
                 bind_correction(self.j,op,str(uuid4()))
             api=Mock()
             api.get.side_effect=lambda *a,**k:dict(doc)
+            order={"displayFinancialStatus":"PAID"}
             index=({"1/TEST":[(self.uid,"1/KOR/TEST","1/TEST")]},{"1/KOR/TEST":[self.uid]})
             with patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
-                self.assertEqual(resume_correction(api,self.j,self.e,"123",{},c,"business",pending_correction(self.j,"123")),"waiting_correction_finalization")
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",order,c,"business",pending_correction(self.j,"123")),"waiting_correction_finalization")
                 self.assertEqual(self.j.state("123")[0],0)
                 doc["status"]="sent"
                 j=Journal(str(self.j.path))
-                self.assertEqual(resume_correction(api,j,Effects(j),"123",{},c,"business",pending_correction(j,"123")),"waiting_reconcile")
+                self.assertEqual(resume_correction(api,j,Effects(j),"123",order,c,"business",pending_correction(j,"123")),"waiting_reconcile")
                 self.assertEqual(j.state("123")[0],1)
                 self.assertIsNone(pending_correction(j,"123"))
                 api.post.assert_called_once()
