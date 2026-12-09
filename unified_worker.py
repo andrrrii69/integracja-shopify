@@ -383,7 +383,7 @@ def settle_correction_refund(api,effects,uid,doc,day,verify):
     if state(doc)!=expected:
         require(not doc.get("paid_date") or doc["paid_date"]==day,"correction_refund_date_conflict")
         if (doc.get("paid_price"),doc.get("left_to_pay"))!=(gross,0):
-            require(doc.get("status") in STATUSES and doc.get("paid_price")==0 and
+            require(doc.get("status") in STATUSES|{"draft"} and doc.get("paid_price")==0 and
                     doc.get("left_to_pay")==gross,"correction_refund_balance_conflict")
             effects.once(uid,"refund_amount",lambda:api.set_correction_refund_amount(uid,gross))
             doc=refresh()
@@ -398,6 +398,11 @@ def settle_correction_refund(api,effects,uid,doc,day,verify):
     effects.mark(uid,"refund_amount","confirmed")
     effects.mark(uid,"refund_paid","confirmed")
     return doc
+
+def settle_correction_refund_readback(doc,day):
+    require(doc.get("status")=="paid" and doc.get("paid_price")==doc["gross_price"] and
+            doc.get("left_to_pay")==0 and doc.get("paid_date")==day,
+            "correction_refund_paid_unverified")
 
 def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     op,rev,kind,raw,uid=pending
@@ -427,12 +432,17 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     require(history[uid]==(number(doc["number"]),n),"correction_index_identity")
     email=effects.status(uid,"email")
     require(email!="reserved","email_uncertain")
-    if email not in ("accepted","confirmed"):
+    emailed=email in ("accepted","confirmed")
+    settlement_started=effects.status(uid,"refund_amount") is not None
+    refunded=order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED")
+    needs_refund=consumer_release() and doc["gross_price"]<0 and (settlement_started or refunded or not emailed)
+    refund_day=None
+    if not emailed:
         require(email is None,"unknown_email_state")
         # Never silently resend a document finalized by another operator.
         # A KSeF submission can itself change a business document's status.
         ksef=effects.status(uid,"ksef")
-        require(doc["status"]=="draft" or
+        require(doc["status"]=="draft" or (needs_refund and settlement_started) or
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
         _,current=correction_plan(record,original,order)
@@ -440,6 +450,21 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
         verified_recipient(doc,client,target["recipient_digest"])
         fresh_order(oid,order,client)
+    if needs_refund:
+        if not refunded and not settlement_started:
+            return "waiting_correction_refund"
+        if emailed and doc["status"]=="draft" and not settlement_started:
+            return "waiting_correction_finalization"
+        require(money(shop_amount(order["netPaymentSet"]))==total(target["invoice_rows"])[0] and
+                money(shop_amount(order["currentTotalPriceSet"]))==total(target["invoice_rows"])[0],
+                "correction_refund_order_balance_changed")
+        refund_day=confirmed_correction_refund_date(oid,order,doc,prior)
+        require(refund_day is not None,"correction_refund_requires_verified_transaction")
+        fresh_order(oid,order,client)
+        doc=settle_correction_refund(api,effects,uid,doc,refund_day,
+            lambda row:verify_correction_readback(row,uid,marker,record,target,original))
+        settle_correction_refund_readback(doc,refund_day)
+    if not emailed:
         result=deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,target["recipient_digest"])
         if result!="complete":
             return result
@@ -448,19 +473,10 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         require(effects.status(uid,"ksef")=="confirmed","ksef_not_confirmed")
     doc=api.get(path)
     verify_correction_readback(doc,uid,marker,record,target,original)
-    settlement_started=effects.status(uid,"refund_amount") is not None
-    if doc["status"]=="draft" and not settlement_started:
+    if doc["status"]=="draft":
         return "waiting_correction_finalization"
-    if (consumer_release() and doc["gross_price"]<0 and
-            (settlement_started or order["displayFinancialStatus"] in ("REFUNDED","PARTIALLY_REFUNDED"))):
-        require(money(shop_amount(order["netPaymentSet"]))==total(target["invoice_rows"])[0] and
-                money(shop_amount(order["currentTotalPriceSet"]))==total(target["invoice_rows"])[0],
-                "correction_refund_order_balance_changed")
-        day=confirmed_correction_refund_date(oid,order,doc,prior)
-        require(day is not None,"correction_refund_requires_verified_transaction")
-        fresh_order(oid,order,client)
-        doc=settle_correction_refund(api,effects,uid,doc,day,
-            lambda row:verify_correction_readback(row,uid,marker,record,target,original))
+    if refund_day is not None:
+        settle_correction_refund_readback(doc,refund_day)
     final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
     verify_effective(api,correction_index(api),final)
     # The remote UUID remains bound to this exact operation across restarts.
@@ -779,6 +795,31 @@ def self_test():
                  "services":[dict(before,group="1",correction=False),
                              dict(before,group="1",correction=True,quantity=0,net_price=0,tax_price=0,gross_price=0)]}
             return op,original,record,target,doc,c
+        def test_consumer_refund_is_settled_before_email(self):
+            op,original,record,target,doc,c=self.correction_fixture()
+            bind_correction(self.j,op,self.uid)
+            zero={"shopMoney":{"amount":"0.00","currencyCode":"PLN"}}
+            order={"displayFinancialStatus":"REFUNDED","netPaymentSet":zero,"currentTotalPriceSet":zero}
+            day="2026-12-09"
+            doc.update(paid_price=0,left_to_pay=-1230,paid_date=None)
+            api=Mock()
+            api.get.side_effect=lambda *a,**k:dict(doc)
+            def amount(uid,value):
+                self.assertEqual(value,-1230)
+                doc.update(paid_price=value,left_to_pay=0)
+            def post(path,body):
+                if path.endswith("/paid.json"):
+                    doc.update(status="paid",paid_date=day)
+                else:
+                    settle_correction_refund_readback(doc,day)
+            api.set_correction_refund_amount.side_effect=amount
+            api.post.side_effect=post
+            index=({"1/TEST":[(self.uid,"1/KOR/TEST","1/TEST")]},{"1/KOR/TEST":[self.uid]})
+            with patch(__name__+".consumer_release",return_value=True),patch(__name__+".confirmed_correction_refund_date",return_value=day),patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",order,c,"business",pending_correction(self.j,"123")),"waiting_reconcile")
+            self.assertEqual([x.args[0].rsplit("/",1)[-1] for x in api.post.call_args_list],
+                             ["paid.json","deliver_via_email.json"])
+            self.assertEqual(self.e.status(self.uid,"email"),"accepted")
         def test_correction_draft_resume_without_duplicate(self):
             op,original,record,target,doc,c=self.correction_fixture()
             bind_correction(self.j,op,self.uid)
@@ -788,7 +829,7 @@ def self_test():
             api.get.side_effect=lambda *a,**k:dict(doc)
             order={"displayFinancialStatus":"PAID"}
             index=({"1/TEST":[(self.uid,"1/KOR/TEST","1/TEST")]},{"1/KOR/TEST":[self.uid]})
-            with patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
+            with patch(__name__+".consumer_release",return_value=False),patch(__name__+".correction_index",return_value=index),patch(__name__+".verify_effective",return_value=original),patch(__name__+".correction_plan",return_value=({},target)),patch(__name__+".fresh_order"),patch(__name__+".invoice_identity",return_value={("same",)}),patch(__name__+".order_identity",return_value={("same",)}):
                 self.assertEqual(resume_correction(api,self.j,self.e,"123",order,c,"business",pending_correction(self.j,"123")),"waiting_correction_finalization")
                 self.assertEqual(self.j.state("123")[0],0)
                 doc["status"]="sent"
