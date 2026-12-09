@@ -140,7 +140,12 @@ class API(ReadAPI):
         live_config()
         require(uid==SHIPPING_ROUNDING_UUID,"correction_draft_write_scope")
         path="/corrective_invoices/"+verified_uuid(uid)+".json"
+        # inFakt rejected explicit PIT rates on this existing draft's PUT.
+        # Let the account default apply, then verify every 5.5% rate on GET
+        # before this correction can settle or reach the customer.
         rows=[dict(row,group=int(row["group"])) for row in services]
+        for row in rows:
+            row.pop("flat_rate_tax_symbol",None)
         response=self.session.put(BASE+path,json={"corrective_invoice":{"services":rows}},
                                   timeout=25,allow_redirects=False)
         if response.status_code==422:
@@ -513,7 +518,7 @@ def repair_shipping_rounding_draft(api,journal,effects,pending,record,original,o
         verify_correction_readback(doc,uid,marker,record,incorrect,original)
         services=plan(original,record["invoice_rows"],repaired["invoice_rows"])["corrective_invoice"]["services"]
         fresh_order(oid,order,client)
-        effects.once(uid,"shipping_vat_rounding_group_retry",lambda:api.update_correction_draft_services(uid,services))
+        effects.once(uid,"shipping_vat_rounding_default_rate_retry",lambda:api.update_correction_draft_services(uid,services))
         doc=api.get("/corrective_invoices/"+uid+".json")
     require(doc.get("status")=="draft" and doc.get("paid_price")==0,"shipping_rounding_readback_not_draft")
     require(doc.get("left_to_pay")==-10598,"shipping_rounding_readback_balance_mismatch")
@@ -771,7 +776,7 @@ def log_shipping_rounding(status,reason):
     print("SHIPPING ROUNDING",status,code,flush=True)
 
 def retry_shipping_rounding_review(db,journal):
-    migration="2026-12-09-shipping-rounding-numeric-groups"
+    migration="2026-12-09-shipping-rounding-default-rate"
     if db.execute("SELECT 1 FROM unified_queue_migrations WHERE name=?",(migration,)).fetchone():
         return
     pending=pending_correction(journal,SHIPPING_ROUNDING_ORDER)
