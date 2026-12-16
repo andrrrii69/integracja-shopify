@@ -52,7 +52,7 @@ def run_batch(logger):
     if live:
         # Only structured status codes for this repair, no API or recipient data.
         for line in proc.stdout.splitlines():
-            if re.fullmatch(r"SHIPPING ROUNDING (?:complete|waiting|review) [A-Za-z_][A-Za-z0-9_:.\-]{0,90}",line):
+            if re.fullmatch(r"(?:SHIPPING ROUNDING|EXCHANGE REPAIR) (?:complete|waiting|review) [A-Za-z_][A-Za-z0-9_:.\-]{0,90}",line):
                 logger.info("%s",line)
         record("ok","live batch completed; inspect unified_event_results")
         return True
