@@ -47,7 +47,7 @@ def fixture():
               "paid_price":13497,"left_to_pay":0,"currency":"PLN","client_email":client["email"]}
     record.update(invoice_uuid=original["uuid"],invoice_number=original["number"])
     o=copy.deepcopy(o)
-    fee={"id":"sale6","actionType":"ORDER","lineType":"FEE","quantity":None,
+    fee={"id":"gid://shopify/Sale/6","actionType":"ORDER","lineType":"FEE","quantity":None,
          "totalAmount":bag("12.99"),"totalTaxAmount":bag("0.00"),"taxes":[],
          "fee":{"__typename":"ReturnShippingFee","id":"gid://shopify/Fee/1",
                 "amountSet":bag("12.99"),"finalizedTaxAmountSet":bag("0.00")}}
@@ -77,7 +77,7 @@ class ExchangeTests(unittest.TestCase):
         body,target=documents.correction_plan(self.record,self.original,self.o,preserve_totals=True)
         self.assertEqual(documents.total(self.record["invoice_rows"]),(13497,10973,2524))
         self.assertEqual(documents.total(target["invoice_rows"]),(15196,12354,2842))
-        fee=[r for r in target["invoice_rows"] if r["key"]=="shipping:exchange:1"][0]
+        fee=[r for r in target["invoice_rows"] if r["key"]=="shipping:exchange:sale:6"][0]
         self.assertEqual((fee["gross_price"],fee["net_price"],fee["tax_price"],fee["tax_symbol"]),(1299,1056,243,"23"))
         self.assertEqual(tuple(a-b for a,b in zip(documents.total(target["invoice_rows"]),documents.total(self.record["invoice_rows"]))),(1699,1381,318))
         self.assertEqual(len(body["corrective_invoice"]["services"]),6)
@@ -104,6 +104,51 @@ class ExchangeTests(unittest.TestCase):
         self.o["agreements"]["nodes"][1]["sales"]["nodes"][2]["fee"]["amountSet"]=bag("12.98")
         with self.assertRaisesRegex(baselines.NeedsReview,"exchange_shipping_fee_mismatch"):
             baselines.shop_state(self.o)
+
+    def test_owner_policy_without_read_returns(self):
+        o=copy.deepcopy(self.o); fee=o["agreements"]["nodes"][1]["sales"]["nodes"][2]
+        del fee["fee"]; fee["confirmed_exchange_shipping_policy"]=True
+        self.assertEqual(baselines.shop_state(self.o),baselines.shop_state(o))
+        body,target=documents.correction_plan(self.record,self.original,o,preserve_totals=True)
+        self.assertEqual(documents.total(target["invoice_rows"]),(15196,12354,2842))
+        # Switching to the detailed route must not create another correction.
+        self.assertIsNone(documents.correction_plan(target,self.original,self.o,preserve_totals=True)[0])
+
+    def test_policy_requires_actual_exchange_and_one_fee(self):
+        o=copy.deepcopy(self.o); fee=o["agreements"]["nodes"][1]["sales"]["nodes"][2]
+        del fee["fee"]; fee["confirmed_exchange_shipping_policy"]=True
+        duplicate=copy.deepcopy(fee); duplicate["id"]="gid://shopify/Sale/7"
+        o["agreements"]["nodes"][1]["sales"]["nodes"].append(duplicate)
+        with self.assertRaisesRegex(baselines.NeedsReview,"exchange_shipping_policy_review"):
+            baselines.shop_state(o)
+        o["agreements"]["nodes"][1]["sales"]["nodes"].pop()
+        o["agreements"]["nodes"][1]["sales"]["nodes"].pop(1)
+        with self.assertRaisesRegex(baselines.NeedsReview,"unsupported_sale_type"):
+            baselines.shop_state(o)
+
+    def test_missing_scope_does_not_query_restricted_details(self):
+        raw=copy.deepcopy(self.o); del raw["agreements"]["nodes"][1]["sales"]["nodes"][2]["fee"]
+        replies=[{"order":raw},{"order":self.c},{"currentAppInstallation":{"accessScopes":[{"handle":"read_orders"}]}}]
+        with patch.object(documents.shopify_auth,"graphql",side_effect=replies) as api:
+            o,_=documents.read_order("123")
+            self.assertTrue(o["agreements"]["nodes"][1]["sales"]["nodes"][2]["confirmed_exchange_shipping_policy"])
+            self.assertEqual(api.call_count,3)
+            self.assertEqual(api.call_args.args[0],documents.FEE_SCOPE_QUERY)
+
+    def test_present_scope_query_failure_is_not_policy_fallback(self):
+        raw=copy.deepcopy(self.o); del raw["agreements"]["nodes"][1]["sales"]["nodes"][2]["fee"]
+        replies=[{"order":raw},{"order":self.c},{"currentAppInstallation":{"accessScopes":[{"handle":"read_returns"}]}},RuntimeError("test")]
+        with patch.object(documents.shopify_auth,"graphql",side_effect=replies):
+            with self.assertRaises(documents.FeeDetailsReadFailed):
+                documents.read_order("123")
+
+    def test_legacy_fee_id_key_does_not_create_new_correction(self):
+        _,record=documents.correction_plan(self.record,self.original,self.o,preserve_totals=True)
+        for group in ("shopify_rows","invoice_rows"):
+            for row in record[group]:
+                if row["key"]=="shipping:exchange:sale:6":
+                    row["key"]="shipping:exchange:1"
+        self.assertIsNone(documents.correction_plan(record,self.original,self.o,preserve_totals=True)[0])
 
     def test_confirmed_dopłata(self):
         with patch.object(worker.shopify_auth,"graphql",return_value={"order":{"updatedAt":self.o["updatedAt"],"transactions":self.transactions}}):
