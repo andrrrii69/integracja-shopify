@@ -402,6 +402,11 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
             # An amount-only PUT recalculates explicitly supplied line VAT.
             body["corrective_invoice"]["paid_price"]=gross_delta
             target["refund_paid_date"]=refund_day
+        elif gross_delta>0:
+            paid_day=confirmed_exchange_payment_date(oid,order,original,record,gross_delta)
+            require(paid_day,"exchange_payment_requires_verified_transaction")
+            body["corrective_invoice"]["paid_price"]=gross_delta
+            target["correction_payment_date"]=paid_day
     require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
     target["recipient_digest"]=recipient_digest(client)
     fresh_order(oid,order,client)
@@ -449,6 +454,65 @@ def confirmed_correction_refund_date(oid,order,doc,prior):
         return None
     day=dt(refund["processedAt"]).astimezone(ZONE).date().isoformat()
     return day if day<=datetime.now(ZONE).date().isoformat() else None
+
+def confirmed_exchange_payment_date(oid,order,original,record,delta):
+    """Match the first exchange surcharge to one additional PayU capture.
+    Do not guess allocation across several corrections, refunds or deposits.
+    """
+    base=total(record["invoice_rows"])[0]
+    day=original.get("paid_date")
+    if (delta<=0 or record["indexed_correction_uuids"] or not day
+            or not payment_confirmed(original,day) or original["gross_price"]!=base
+            or order["displayFinancialStatus"]!="PAID"
+            or money(shop_amount(order["netPaymentSet"]))!=base+delta
+            or money(shop_amount(order["currentTotalPriceSet"]))!=base+delta):
+        return None
+    old=set(record["sale_ids"])
+    agreements=[a for a in order["agreements"]["nodes"] if
+                any(s["id"] not in old for s in a["sales"]["nodes"])]
+    if len(agreements)!=1 or agreements[0]["reason"]!="RETURN":
+        return None
+    a=agreements[0]
+    if (not any(s["lineType"]=="PRODUCT" and s["actionType"]=="RETURN" for s in a["sales"]["nodes"])
+            or not any(s["lineType"]=="PRODUCT" and s["actionType"]=="ORDER" for s in a["sales"]["nodes"])):
+        return None
+    p=shopify_auth.graphql(PAY_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
+    require(p and p["updatedAt"]==order["updatedAt"],"order_changed_before_write")
+    tx=p["transactions"]
+    if len(tx)>=100 or any(x["kind"]=="REFUND" and x["status"]!="FAILURE" for x in tx):
+        return None
+    captures=[x for x in tx if x["kind"] in ("SALE","CAPTURE") and x["status"]=="SUCCESS"]
+    if (len(captures)!=2 or not all("payu" in (x.get("gateway") or "").casefold()
+                                  and x.get("processedAt") for x in captures)
+            or any(x["kind"] in ("SALE","CAPTURE") and x["status"]=="PENDING" for x in tx)):
+        return None
+    first,extra=sorted(captures,key=lambda x:dt(x["processedAt"]))
+    if (money(shop_amount(first["amountSet"]))!=base
+            or money(shop_amount(extra["amountSet"]))!=delta
+            or dt(first["processedAt"]).astimezone(ZONE).date().isoformat()!=day
+            or not dt(first["processedAt"])<dt(a["happenedAt"])<=dt(extra["processedAt"])):
+        return None
+    paid_day=dt(extra["processedAt"]).astimezone(ZONE).date().isoformat()
+    return paid_day if paid_day<=datetime.now(ZONE).date().isoformat() else None
+
+
+def settle_exchange_payment(api,effects,uid,doc,day,verify):
+    """Settle only a correction created with its verified paid_price.
+    A second ambiguous write or amount-only PUT is deliberately forbidden.
+    """
+    require(doc["gross_price"]>0 and doc.get("paid_price")==doc["gross_price"]
+            and doc.get("left_to_pay")==0,"exchange_prepaid_amount_unverified")
+    if not payment_confirmed(doc,day):
+        require(doc.get("status")=="draft" and not doc.get("paid_date"),
+                "exchange_payment_status_conflict")
+        path="/corrective_invoices/"+uid+".json"
+        effects.once(uid,"exchange_paid",lambda:api.post(path.removesuffix(".json")+"/paid.json",{"paid_date":day}))
+        doc=api.get(path)
+        verify(doc)
+    require(payment_confirmed(doc,day),"exchange_payment_readback_unverified")
+    effects.mark(uid,"exchange_paid","confirmed")
+    return doc
+
 
 def settle_correction_refund(api,effects,uid,doc,day,verify):
     path="/corrective_invoices/"+uid+".json"
@@ -595,12 +659,17 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     refunded=order.get("displayFinancialStatus") in ("REFUNDED","PARTIALLY_REFUNDED")
     needs_refund=consumer_release() and doc["gross_price"]<0 and (settlement_started or refunded or not emailed)
     refund_day=None
+    needs_exchange_payment=consumer_release() and doc["gross_price"]>0
+    exchange_day=target.get("correction_payment_date") if needs_exchange_payment else None
+    if needs_exchange_payment:
+        require(bool(exchange_day),"exchange_payment_requires_verified_transaction")
     if not emailed:
         require(email is None,"unknown_email_state")
         # Never silently resend a document finalized by another operator.
         # A KSeF submission can itself change a business document's status.
         ksef=effects.status(uid,"ksef")
         require(doc["status"]=="draft" or (needs_refund and settlement_started) or
+                (needs_exchange_payment and payment_confirmed(doc,exchange_day)) or
                 (bool(doc.get("client_tax_code")) and ksef in ("accepted","confirmed")),
                 "correction_finalized_outside_worker")
         planned_rounding=target.get("round_shipping_gross",False)
@@ -634,6 +703,14 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         doc=settle_correction_refund(api,effects,uid,doc,refund_day,
             lambda row:verify_correction_readback(row,uid,marker,record,target,original))
         settle_correction_refund_readback(doc,refund_day)
+    if needs_exchange_payment:
+        if not emailed:
+            require(confirmed_exchange_payment_date(oid,order,original,record,doc["gross_price"])==exchange_day,
+                    "exchange_payment_changed")
+            fresh_order(oid,order,client)
+            doc=settle_exchange_payment(api,effects,uid,doc,exchange_day,
+                lambda row:verify_correction_readback(row,uid,marker,record,target,original))
+        require(payment_confirmed(doc,exchange_day),"exchange_payment_readback_unverified")
     if not emailed:
         result=deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,target["recipient_digest"])
         if result!="complete":
@@ -647,6 +724,8 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         return "waiting_correction_finalization"
     if refund_day is not None:
         settle_correction_refund_readback(doc,refund_day)
+    if needs_exchange_payment:
+        require(payment_confirmed(doc,exchange_day),"exchange_payment_readback_unverified")
     final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
     verify_effective(api,correction_index(api),final)
     # The remote UUID remains bound to this exact operation across restarts.
@@ -763,6 +842,12 @@ def process_order(api,journal,effects,oid,order,client,records,links,cut,policy)
                 raise Hold("original_delivery_before_correction_review")
             continue
         fresh_order(oid,order,client)
+        if (kind=="original" and doc.get("paid_date") and payment_confirmed(doc,doc["paid_date"])
+                and effects.status(uid,"email") in ("accepted","confirmed")):
+            # The original payment was settled against the original invoice.
+            # Do not compare it to later order payments or re-mark/re-send it.
+            verified_recipient(doc,client,bound_digest)
+            continue
         result=deliver(api,effects,uid,kind,doc,client,order,policy,True,oid,bound_digest)
         if result!="complete":
             return result
@@ -846,6 +931,20 @@ def retry_correction_reviews(db):
             (MANUAL_REFUND_OID,))
     db.commit()
 
+EXCHANGE_RETRY_OID="14135575511422"
+
+def retry_exchange_review(db):
+    # Revisit only the confirmed exchange's pre-write review. The journal and
+    # current remote history are still checked before any write.
+    migration="2026-12-16-exchange-shipping-10543"
+    if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",(migration,time.time())).rowcount:
+        db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
+            reason='retry_exchange_shipping'
+            WHERE order_id=? AND status='review' AND reason IN (
+                'Hold:paid_amount_differs','NeedsReview:unsupported_sale_type',
+                'Hold:correction_payment_balance_manual_review')""",(EXCHANGE_RETRY_OID,))
+    db.commit()
+
 def batch():
     cut=live_config()
     pilot=release_scope()
@@ -863,6 +962,7 @@ def batch():
         retry_order_change_reviews(db)
         retry_shipping_rounding_review(db,journal)
         retry_correction_reviews(db)
+        retry_exchange_review(db)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -889,6 +989,9 @@ def batch():
                     [(t,e,oid,status,reason[:180],time.time()) for t,e in keys])
             if oid==SHIPPING_ROUNDING_ORDER:
                 log_shipping_rounding(status,reason)
+            if oid==EXCHANGE_RETRY_OID:
+                code=reason if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.\-]{0,90}",reason) else "detail_omitted"
+                print("EXCHANGE REPAIR",status,code,flush=True)
             print("UNIFIED",oid,status,reason[:180],flush=True)
         print("UNIFIED BATCH",len(events),flush=True)
 
