@@ -27,6 +27,22 @@ CLIENT_QUERY="""query InvoiceClient($id:ID!) {
   billingAddress { firstName lastName company address1 address2 city zip countryCodeV2 }
  }
 }"""
+# Separate query: ordinary order processing must not depend on access to fee
+# details. A fee with missing/ambiguous type or tax evidence stays on review.
+FEE_QUERY="""query ExchangeShippingFee($id:ID!) {
+ order(id:$id) { id updatedAt agreements(first:30) {
+   pageInfo { hasNextPage }
+   nodes { id sales(first:50) {
+     pageInfo { hasNextPage }
+     nodes { id lineType ... on FeeSale { fee { __typename id
+       ... on ReturnShippingFee {
+         amountSet { shopMoney { amount currencyCode } }
+         finalizedTaxAmountSet { shopMoney { amount currencyCode } }
+       }
+     } } }
+   } }
+ } }
+}"""
 ZONE=ZoneInfo("Europe/Warsaw")
 
 def require(ok,reason):
@@ -147,6 +163,20 @@ def read_order(oid):
     order=shopify_auth.graphql(QUERY,{"id":gid})["order"]
     client=shopify_auth.graphql(CLIENT_QUERY,{"id":gid})["order"]
     require(bool(order and client) and order["id"]==client["id"]==gid,"order_unavailable")
+    fees=[sale for a in order["agreements"]["nodes"] for sale in a["sales"]["nodes"]
+          if sale["lineType"]=="FEE"]
+    if fees:
+        detail=shopify_auth.graphql(FEE_QUERY,{"id":gid})["order"]
+        require(bool(detail) and detail["id"]==gid and detail["updatedAt"]==order["updatedAt"]==client["updatedAt"],
+                "order_changed_during_read")
+        conn=detail["agreements"]
+        require(not conn["pageInfo"]["hasNextPage"] and
+                all(not a["sales"]["pageInfo"]["hasNextPage"] for a in conn["nodes"]),"fee_pagination")
+        raw=[sale for a in conn["nodes"] for sale in a["sales"]["nodes"] if sale["lineType"]=="FEE"]
+        by_id={s["id"]:s.get("fee") for s in raw}
+        require(len(raw)==len(by_id)==len(fees) and set(by_id)=={s["id"] for s in fees},"fee_sales_changed")
+        for sale in fees:
+            sale["fee"]=by_id[sale["id"]]
     return order,client
 
 def correction_plan(record,original,order,*,round_shipping_gross=False,preserve_totals=False):
@@ -178,6 +208,8 @@ def correction_plan(record,original,order,*,round_shipping_gross=False,preserve_
     payload["send_to_ksef"]=False
     expected=dict(record,invoice_rows=after,shopify_rows=target,sale_ids=sales,
                   shopify_updated_at=order["updatedAt"],shipping_vat_roundings=result["shipping_vat_roundings"])
+    expected.pop("correction_payment_date",None)
+    expected.pop("refund_paid_date",None)
     if round_shipping_gross or preserve_totals:
         original_date=original["invoice_date"]
         document=payload["corrective_invoice"]

@@ -44,7 +44,7 @@ QUERY="""query BaselineHistory($id:ID!) {
  }
 }"""
 from corrections import money, shop_amount
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 class NeedsReview(ValueError):
     pass
@@ -109,6 +109,12 @@ def shop_state(order):
     check(len({s["id"] for s in sales})==len(sales),"duplicate_sale")
     groups={}
     adjustment=[0,0]
+    # A ReturnShippingFee is a verified shipping charge, not a restocking
+    # fee. Shopify can omit VAT on this fee, so keep the raw Shopify tax
+    # reconciliation separate from the fiscal VAT derived from the exchanged
+    # goods. The shop sells these goods at one rate; mixed rates require review.
+    fee_vat_delta=0
+    fee_context={s["id"]:a for a in agreements for s in a["sales"]["nodes"] if s["lineType"]=="FEE"}
     shipping={s["shippingLine"]["id"]:s["shippingLine"]["title"] for s in sales
               if s["lineType"]=="SHIPPING" and s.get("shippingLine")}
     for s in sales:
@@ -136,6 +142,40 @@ def shop_state(order):
             key="shipping:"+ident.rsplit("/",1)[-1]
             name="Wysyłka - "+name
             q=0
+        elif kind=="FEE":
+            fee=s.get("fee") or {}
+            agreement=fee_context[s["id"]]
+            exchanged=[x for x in agreement["sales"]["nodes"] if
+                       x["lineType"]=="PRODUCT" and x["actionType"]=="ORDER"]
+            returned=[x for x in agreement["sales"]["nodes"] if
+                      x["lineType"]=="PRODUCT" and x["actionType"]=="RETURN"]
+            check(fee.get("__typename")=="ReturnShippingFee" and agreement["reason"]=="RETURN"
+                  and action=="ORDER" and g>0 and exchanged and returned,"unsupported_sale_type")
+            check(bool(re.fullmatch(r"gid://shopify/Fee/[0-9]+",fee.get("id","")))
+                  and money(shop_amount(fee["amountSet"]))==g
+                  and fee.get("finalizedTaxAmountSet") is not None
+                  and money(shop_amount(fee["finalizedTaxAmountSet"]))==t,"exchange_shipping_fee_mismatch")
+            rates={Decimal(str(x["taxLine"]["rate"])) for product in exchanged+returned
+                   for x in product["taxes"]}
+            check(len(rates)==1 and rates.issubset({Decimal(".23"),Decimal(".08"),Decimal(".05")})
+                  and all(product["taxes"] for product in exchanged+returned),"exchange_shipping_tax_rate")
+            rate=next(iter(rates))
+            expected=int((Decimal(g)*rate/(1+rate)).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+            if t:
+                check(abs(t-expected)<=1 and
+                      {Decimal(str(x["taxLine"]["rate"])) for x in s["taxes"]}==rates
+                      and sum(money(shop_amount(x["amount"])) for x in s["taxes"])==t,
+                      "exchange_shipping_tax_mismatch")
+                vat=t
+            else:
+                check(not s["taxes"],"exchange_shipping_tax_mismatch")
+                vat=expected
+            key="shipping:exchange:"+fee["id"].rsplit("/",1)[-1]
+            check(key not in groups,"duplicate_exchange_shipping_fee")
+            groups[key]={"key":key,"name":"Ponowna wysyłka - wymiana","quantity":1,
+                         "gross_price":g,"tax_price":vat,"rates":rates}
+            fee_vat_delta+=vat-t
+            continue
         else:
             raise NeedsReview("unsupported_sale_type")
         row=groups.setdefault(key,{"key":key,"name":name,"quantity":0,"gross_price":0,"tax_price":0,"rates":set()})
@@ -161,7 +201,7 @@ def shop_state(order):
         r["tax_symbol"]=str(int(rate*100))
         result.append(r)
     check(sum(r["gross_price"] for r in result)==money(shop_amount(order["currentTotalPriceSet"])) and
-          sum(r["tax_price"] for r in result)==money(shop_amount(order["currentTotalTaxSet"])),"shop_total_mismatch")
+          sum(r["tax_price"] for r in result)-fee_vat_delta==money(shop_amount(order["currentTotalTaxSet"])),"shop_total_mismatch")
     return sorted(result,key=lambda r:r["key"]),sorted(s["id"] for s in sales)
 
 def map_rows(actual,expected,allow_rounding):
