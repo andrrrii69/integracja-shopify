@@ -149,12 +149,23 @@ def shop_state(order):
                        x["lineType"]=="PRODUCT" and x["actionType"]=="ORDER"]
             returned=[x for x in agreement["sales"]["nodes"] if
                       x["lineType"]=="PRODUCT" and x["actionType"]=="RETURN"]
-            check(fee.get("__typename")=="ReturnShippingFee" and agreement["reason"]=="RETURN"
-                  and action=="ORDER" and g>0 and exchanged and returned,"unsupported_sale_type")
-            check(bool(re.fullmatch(r"gid://shopify/Fee/[0-9]+",fee.get("id","")))
-                  and money(shop_amount(fee["amountSet"]))==g
-                  and fee.get("finalizedTaxAmountSet") is not None
-                  and money(shop_amount(fee["finalizedTaxAmountSet"]))==t,"exchange_shipping_fee_mismatch")
+            # This fallback is explicitly limited to an exchange, with one
+            # fee and both returned and newly sold products; the shop owner
+            # confirmed this is always the new courier charge. Where fee
+            # detail is accessible it must match the ReturnShippingFee type.
+            policy=s.get("confirmed_exchange_shipping_policy") is True
+            check(agreement["reason"]=="RETURN" and action=="ORDER" and g>0
+                  and exchanged and returned,"unsupported_sale_type")
+            if policy:
+                check(not fee and sum(x["lineType"]=="FEE" for x in agreement["sales"]["nodes"])==1
+                      and bool(re.fullmatch(r"gid://shopify/Sale/[0-9]+",s["id"])),
+                      "exchange_shipping_policy_review")
+            else:
+                check(fee.get("__typename")=="ReturnShippingFee","unsupported_sale_type")
+                check(bool(re.fullmatch(r"gid://shopify/Fee/[0-9]+",fee.get("id","")))
+                      and money(shop_amount(fee["amountSet"]))==g
+                      and fee.get("finalizedTaxAmountSet") is not None
+                      and money(shop_amount(fee["finalizedTaxAmountSet"]))==t,"exchange_shipping_fee_mismatch")
             rates={Decimal(str(x["taxLine"]["rate"])) for product in exchanged+returned
                    for x in product["taxes"]}
             check(len(rates)==1 and rates.issubset({Decimal(".23"),Decimal(".08"),Decimal(".05")})
@@ -170,7 +181,7 @@ def shop_state(order):
             else:
                 check(not s["taxes"],"exchange_shipping_tax_mismatch")
                 vat=expected
-            key="shipping:exchange:"+fee["id"].rsplit("/",1)[-1]
+            key="shipping:exchange:sale:"+s["id"].rsplit("/",1)[-1]
             check(key not in groups,"duplicate_exchange_shipping_fee")
             groups[key]={"key":key,"name":"Ponowna wysyłka - wymiana","quantity":1,
                          "gross_price":g,"tax_price":vat,"rates":rates}

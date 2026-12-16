@@ -29,6 +29,9 @@ CLIENT_QUERY="""query InvoiceClient($id:ID!) {
 }"""
 # Separate query: ordinary order processing must not depend on access to fee
 # details. A fee with missing/ambiguous type or tax evidence stays on review.
+FEE_SCOPE_QUERY="""query ExchangeFeeScope {
+ currentAppInstallation { accessScopes { handle } }
+}"""
 FEE_QUERY="""query ExchangeShippingFee($id:ID!) {
  order(id:$id) { id updatedAt agreements(first:30) {
    pageInfo { hasNextPage }
@@ -44,6 +47,12 @@ FEE_QUERY="""query ExchangeShippingFee($id:ID!) {
  } }
 }"""
 ZONE=ZoneInfo("Europe/Warsaw")
+
+class FeeScopeReadFailed(RuntimeError):
+    pass
+
+class FeeDetailsReadFailed(RuntimeError):
+    pass
 
 def require(ok,reason):
     if not ok:
@@ -166,21 +175,50 @@ def read_order(oid):
     fees=[sale for a in order["agreements"]["nodes"] for sale in a["sales"]["nodes"]
           if sale["lineType"]=="FEE"]
     if fees:
-        detail=shopify_auth.graphql(FEE_QUERY,{"id":gid})["order"]
-        require(bool(detail) and detail["id"]==gid and detail["updatedAt"]==order["updatedAt"]==client["updatedAt"],
-                "order_changed_during_read")
-        conn=detail["agreements"]
-        require(not conn["pageInfo"]["hasNextPage"] and
-                all(not a["sales"]["pageInfo"]["hasNextPage"] for a in conn["nodes"]),"fee_pagination")
-        raw=[sale for a in conn["nodes"] for sale in a["sales"]["nodes"] if sale["lineType"]=="FEE"]
-        by_id={s["id"]:s.get("fee") for s in raw}
-        require(len(raw)==len(by_id)==len(fees) and set(by_id)=={s["id"] for s in fees},"fee_sales_changed")
-        for sale in fees:
-            sale["fee"]=by_id[sale["id"]]
+        # Owner confirmed on 2026-12-16: an additional fee on an actual
+        # product exchange is solely the courier charge for re-shipment.
+        # Avoid access expansion: use existing Sale data if read_returns is
+        # not granted; do not infer missing permissions from transient errors.
+        try:
+            installation=shopify_auth.graphql(FEE_SCOPE_QUERY)["currentAppInstallation"]
+        except (RuntimeError,KeyError) as exc:
+            raise FeeScopeReadFailed("shopify_fee_scope_read_failed") from exc
+        scopes={x["handle"] for x in installation["accessScopes"]}
+        if "read_returns" not in scopes:
+            for sale in fees:
+                sale["confirmed_exchange_shipping_policy"]=True
+        else:
+            try:
+                detail=shopify_auth.graphql(FEE_QUERY,{"id":gid})["order"]
+            except (RuntimeError,KeyError) as exc:
+                raise FeeDetailsReadFailed("shopify_fee_details_read_failed") from exc
+            require(bool(detail) and detail["id"]==gid and detail["updatedAt"]==order["updatedAt"]==client["updatedAt"],
+                    "order_changed_during_read")
+            conn=detail["agreements"]
+            require(not conn["pageInfo"]["hasNextPage"] and
+                    all(not a["sales"]["pageInfo"]["hasNextPage"] for a in conn["nodes"]),"fee_pagination")
+            raw=[sale for a in conn["nodes"] for sale in a["sales"]["nodes"] if sale["lineType"]=="FEE"]
+            by_id={s["id"]:s.get("fee") for s in raw}
+            require(len(raw)==len(by_id)==len(fees) and set(by_id)=={s["id"] for s in fees},"fee_sales_changed")
+            for sale in fees:
+                sale["fee"]=by_id[sale["id"]]
     return order,client
 
 def correction_plan(record,original,order,*,round_shipping_gross=False,preserve_totals=False):
     target,sales=shop_state(order)
+    legacy_keys={r["key"] for r in record["shopify_rows"] if
+                 r["key"].startswith("shipping:exchange:") and not r["key"].startswith("shipping:exchange:sale:")}
+    if legacy_keys:
+        aliases={}
+        for agreement in order["agreements"]["nodes"]:
+            for sale in agreement["sales"]["nodes"]:
+                fee=sale.get("fee") or {}
+                if sale["lineType"]=="FEE" and fee.get("id"):
+                    aliases["shipping:exchange:sale:"+sale["id"].rsplit("/",1)[-1]]="shipping:exchange:"+fee["id"].rsplit("/",1)[-1]
+        require(legacy_keys.issubset(aliases.values()),"legacy_exchange_fee_mapping_review")
+        for r in target:
+            if aliases.get(r["key"]) in legacy_keys:
+                r["key"]=aliases[r["key"]]
     if record.get("split_mode"):
         # Old records carry no grouped keys. Once a grouped line has changed,
         # later additions use the ordinary split representation.
