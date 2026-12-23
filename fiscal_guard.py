@@ -103,25 +103,42 @@ def verify_effective(api,index,record):
     require(all(r.get("flat_rate_tax_symbol")=="5.5" for r in current),"original_flat_rate")
     indexed=history_for(index,n)
     require(set(indexed)==set(record["indexed_correction_uuids"]),"remote_history_changed")
-    docs=[]
+    docs={}
     for u,(cn,ref) in indexed.items():
         doc=api.get("/corrective_invoices/"+u+".json")
         require(uid(doc["uuid"])==u and number(doc.get("number"))==cn and number(doc.get("corrected_invoice_number"))==ref,"correction_identity")
         require(doc.get("client_id")==inv["client_id"] and doc.get("currency")=="PLN" and doc.get("status") in STATUSES,"correction_metadata")
         require(all(str(s.get("flat_rate_tax_symbol"))=="5.5" for s in doc["services"]),"correction_flat_rate")
-        docs.append(doc)
+        docs[u]=doc
     applied={n}
-    while docs:
-        options=[]
-        for i,doc in enumerate(docs):
-            if number(doc["corrected_invoice_number"]) in applied:
-                try:
-                    options.append((i,replay_one(current,doc)))
-                except (ValueError,TypeError,KeyError,ArithmeticError,RuntimeError):
-                    pass
-        require(len(options)==1,"ambiguous_correction_sequence")
-        i,current=options[0]
-        applied.add(number(docs.pop(i)["number"]))
+    payment_ids=record.get("correction_payment_transaction_ids",[])
+    ordered=record["indexed_correction_uuids"]
+    # Journal-owned positive corrections have a verified sequence even when
+    # their changes touch different lines and both reference the original.
+    if payment_ids and len(payment_ids)==len(ordered):
+        require(len(set(payment_ids))==len(payment_ids) and len(ordered)==len(docs),
+                "duplicate_correction_payment")
+        for u in ordered:
+            doc=docs[u]
+            require(number(doc["corrected_invoice_number"]) in applied,"correction_sequence_parent")
+            gross=amounts(doc)[0]
+            require(doc.get("status")=="paid" and bool(doc.get("paid_date")) and gross>0
+                    and doc.get("paid_price")==gross and doc.get("left_to_pay")==0,
+                    "correction_payment_history_changed")
+            current=replay_one(current,doc)
+            applied.add(number(doc["number"]))
+    else:
+        while docs:
+            options=[]
+            for u,doc in docs.items():
+                if number(doc["corrected_invoice_number"]) in applied:
+                    try:
+                        options.append((u,replay_one(current,doc)))
+                    except (ValueError,TypeError,KeyError,ArithmeticError,RuntimeError):
+                        pass
+            require(len(options)==1,"ambiguous_correction_sequence")
+            u,current=options[0]
+            applied.add(number(docs.pop(u)["number"]))
     canonical(record["invoice_rows"])
     require(Counter(map(signature,current))==Counter(map(signature,record["invoice_rows"])),"effective_invoice_changed")
     return inv
