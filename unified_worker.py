@@ -212,7 +212,7 @@ class Effects:
 
 PAY_QUERY="""query InvoicePayment($id:ID!) {
  order(id:$id) { id updatedAt transactions(first:100) {
-   kind status gateway processedAt amountSet { shopMoney { amount currencyCode } }
+   id kind status gateway processedAt amountSet { shopMoney { amount currencyCode } }
  } }
 }"""
 def payment_date(oid,order):
@@ -391,10 +391,16 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
         return None
     consumer_guard(client,original)
     if consumer:
+        before_gross=total(record["invoice_rows"])[0]
+        after_gross=total(target["invoice_rows"])[0]
+        gross_delta=after_gross-before_gross
+        current=money(shop_amount(order["currentTotalPriceSet"]))
+        paid=money(shop_amount(order["netPaymentSet"]))
+        if gross_delta>0 and current==after_gross and before_gross<=paid<current:
+            raise Hold("correction_waiting_for_payment")
         require(order["displayFinancialStatus"] in ("PAID","PARTIALLY_REFUNDED","REFUNDED") and
-                money(shop_amount(order["netPaymentSet"]))==money(shop_amount(order["currentTotalPriceSet"])),
+                paid==current,
                 "correction_payment_balance_manual_review")
-        gross_delta=total(target["invoice_rows"])[0]-total(record["invoice_rows"])[0]
         if gross_delta<0:
             anticipated={"gross_price":gross_delta}
             refund_day=confirmed_correction_refund_date(oid,order,anticipated,record["indexed_correction_uuids"])
@@ -403,9 +409,11 @@ def post_correction(api,journal,oid,revision,record,original,order,client):
             body["corrective_invoice"]["paid_price"]=gross_delta
             target["refund_paid_date"]=refund_day
         elif gross_delta>0:
-            paid_day=confirmed_exchange_payment_date(oid,order,original,record,gross_delta)
-            require(paid_day,"exchange_payment_requires_verified_transaction")
+            payment=confirmed_correction_payment(oid,order,original,record,gross_delta)
+            require(payment,"exchange_payment_requires_verified_transaction")
+            transaction_id,paid_day=payment
             body["corrective_invoice"]["paid_price"]=gross_delta
+            target["correction_payment_transaction_id"]=transaction_id
             target["correction_payment_date"]=paid_day
     require(bool(invoice_identity(original)&order_identity(client)),"correction_buyer_identity")
     target["recipient_digest"]=recipient_digest(client)
@@ -455,14 +463,13 @@ def confirmed_correction_refund_date(oid,order,doc,prior):
     day=dt(refund["processedAt"]).astimezone(ZONE).date().isoformat()
     return day if day<=datetime.now(ZONE).date().isoformat() else None
 
-def confirmed_exchange_payment_date(oid,order,original,record,delta):
-    """Match the first exchange surcharge to one additional PayU capture.
-    Do not guess allocation across several corrections, refunds or deposits.
-    """
+def confirmed_correction_payment(oid,order,original,record,delta):
+    """Match one new sales agreement to one additional PayU capture."""
     base=total(record["invoice_rows"])[0]
+    prior=record.get("correction_payment_transaction_ids",[])
     day=original.get("paid_date")
-    if (delta<=0 or record["indexed_correction_uuids"] or not day
-            or not payment_confirmed(original,day) or original["gross_price"]!=base
+    if (delta<=0 or len(prior)!=len(record["indexed_correction_uuids"])
+            or not day or not payment_confirmed(original,day)
             or order["displayFinancialStatus"]!="PAID"
             or money(shop_amount(order["netPaymentSet"]))!=base+delta
             or money(shop_amount(order["currentTotalPriceSet"]))!=base+delta):
@@ -470,30 +477,48 @@ def confirmed_exchange_payment_date(oid,order,original,record,delta):
     old=set(record["sale_ids"])
     agreements=[a for a in order["agreements"]["nodes"] if
                 any(s["id"] not in old for s in a["sales"]["nodes"])]
-    if len(agreements)!=1 or agreements[0]["reason"]!="RETURN":
+    if len(agreements)!=1:
         return None
-    a=agreements[0]
-    if (not any(s["lineType"]=="PRODUCT" and s["actionType"]=="RETURN" for s in a["sales"]["nodes"])
-            or not any(s["lineType"]=="PRODUCT" and s["actionType"]=="ORDER" for s in a["sales"]["nodes"])):
+    agreement=agreements[0]
+    sales=agreement["sales"]["nodes"]
+    if (any(s["id"] in old for s in sales)
+            or sum(money(shop_amount(s["totalAmount"])) for s in sales)!=delta):
+        return None
+    if agreement["reason"]=="ORDER_EDIT":
+        if not all(s["lineType"]=="PRODUCT" and s["actionType"]=="ORDER"
+                   and money(shop_amount(s["totalAmount"]))>0 for s in sales):
+            return None
+    elif agreement["reason"]=="RETURN":
+        product_actions={s["actionType"] for s in sales if s["lineType"]=="PRODUCT"}
+        if not {"RETURN","ORDER"}.issubset(product_actions):
+            return None
+    else:
         return None
     p=shopify_auth.graphql(PAY_QUERY,{"id":"gid://shopify/Order/"+oid})["order"]
-    require(p and p["updatedAt"]==order["updatedAt"],"order_changed_before_write")
+    require(p and p["id"]==order["id"] and p["updatedAt"]==order["updatedAt"],"order_changed_before_write")
     tx=p["transactions"]
     if len(tx)>=100 or any(x["kind"]=="REFUND" and x["status"]!="FAILURE" for x in tx):
         return None
     captures=[x for x in tx if x["kind"] in ("SALE","CAPTURE") and x["status"]=="SUCCESS"]
-    if (len(captures)!=2 or not all("payu" in (x.get("gateway") or "").casefold()
-                                  and x.get("processedAt") for x in captures)
+    if (len(captures)!=len(prior)+2
+            or not all("payu" in (x.get("gateway") or "").casefold()
+                       and x.get("processedAt")
+                       and re.fullmatch(r"gid://shopify/OrderTransaction/[0-9]+",x.get("id") or "")
+                       and x["amountSet"]["shopMoney"].get("currencyCode")=="PLN" for x in captures)
             or any(x["kind"] in ("SALE","CAPTURE") and x["status"]=="PENDING" for x in tx)):
         return None
-    first,extra=sorted(captures,key=lambda x:dt(x["processedAt"]))
-    if (money(shop_amount(first["amountSet"]))!=base
+    captures.sort(key=lambda x:dt(x["processedAt"]))
+    first,*previous,extra=captures
+    if (len({x["id"] for x in captures})!=len(captures)
+            or [x["id"] for x in previous]!=prior
+            or money(shop_amount(first["amountSet"]))!=original["gross_price"]
+            or sum(money(shop_amount(x["amountSet"])) for x in captures[:-1])!=base
             or money(shop_amount(extra["amountSet"]))!=delta
             or dt(first["processedAt"]).astimezone(ZONE).date().isoformat()!=day
-            or not dt(first["processedAt"])<dt(a["happenedAt"])<=dt(extra["processedAt"])):
+            or not dt(captures[-2]["processedAt"])<dt(agreement["happenedAt"])<=dt(extra["processedAt"])):
         return None
     paid_day=dt(extra["processedAt"]).astimezone(ZONE).date().isoformat()
-    return paid_day if paid_day<=datetime.now(ZONE).date().isoformat() else None
+    return (extra["id"],paid_day) if paid_day<=datetime.now(ZONE).date().isoformat() else None
 
 
 def settle_exchange_payment(api,effects,uid,doc,day,verify):
@@ -661,6 +686,7 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
     refund_day=None
     needs_exchange_payment=consumer_release() and doc["gross_price"]>0
     exchange_day=target.get("correction_payment_date") if needs_exchange_payment else None
+    transaction_id=target.get("correction_payment_transaction_id") if needs_exchange_payment else None
     if needs_exchange_payment:
         require(bool(exchange_day),"exchange_payment_requires_verified_transaction")
     if not emailed:
@@ -705,12 +731,20 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         settle_correction_refund_readback(doc,refund_day)
     if needs_exchange_payment:
         if not emailed:
-            require(confirmed_exchange_payment_date(oid,order,original,record,doc["gross_price"])==exchange_day,
-                    "exchange_payment_changed")
+            payment=confirmed_correction_payment(oid,order,original,record,doc["gross_price"])
+            require(payment and payment[1]==exchange_day
+                    and (transaction_id is None or transaction_id==payment[0]),"exchange_payment_changed")
+            transaction_id=payment[0]
             fresh_order(oid,order,client)
             doc=settle_exchange_payment(api,effects,uid,doc,exchange_day,
                 lambda row:verify_correction_readback(row,uid,marker,record,target,original))
         require(payment_confirmed(doc,exchange_day),"exchange_payment_readback_unverified")
+    final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
+    final.pop("correction_payment_transaction_id",None)
+    if transaction_id:
+        final["correction_payment_transaction_ids"]=record.get("correction_payment_transaction_ids",[])+[transaction_id]
+        if not emailed:
+            verify_effective(api,index,final)
     if not emailed:
         result=deliver(api,effects,uid,"correction",doc,client,order,policy,True,oid,target["recipient_digest"])
         if result!="complete":
@@ -726,7 +760,6 @@ def resume_correction(api,journal,effects,oid,order,client,policy,pending):
         settle_correction_refund_readback(doc,refund_day)
     if needs_exchange_payment:
         require(payment_confirmed(doc,exchange_day),"exchange_payment_readback_unverified")
-    final=dict(target,indexed_correction_uuids=record["indexed_correction_uuids"]+[uid])
     verify_effective(api,correction_index(api),final)
     # The remote UUID remains bound to this exact operation across restarts.
     journal.confirm(op,uid,final)
@@ -932,6 +965,7 @@ def retry_correction_reviews(db):
     db.commit()
 
 EXCHANGE_RETRY_OID="14135575511422"
+ORDER_EDIT_RETRY_OID="14157866140030"
 
 def retry_exchange_review(db):
     # Revisit only the confirmed exchange's pre-write review. The journal and
@@ -943,6 +977,17 @@ def retry_exchange_review(db):
             WHERE order_id=? AND status='review' AND reason IN (
                 'Hold:paid_amount_differs','NeedsReview:unsupported_sale_type',
                 'Hold:correction_payment_balance_manual_review')""",(EXCHANGE_RETRY_OID,))
+    db.commit()
+
+def retry_order_edit_review(db):
+    migration="2026-12-23-paid-order-edit-10705"
+    if db.execute("INSERT OR IGNORE INTO unified_queue_migrations VALUES(?,?)",
+                  (migration,time.time())).rowcount:
+        db.execute("""UPDATE unified_event_results SET status='waiting', checked_at=0,
+            reason='retry_paid_order_edit'
+            WHERE order_id=? AND status='review' AND reason IN (
+                'Hold:exchange_payment_requires_verified_transaction',
+                'Hold:correction_payment_balance_manual_review')""",(ORDER_EDIT_RETRY_OID,))
     db.commit()
 
 def batch():
@@ -963,6 +1008,7 @@ def batch():
         retry_shipping_rounding_review(db,journal)
         retry_correction_reviews(db)
         retry_exchange_review(db)
+        retry_order_edit_review(db)
         events=db.execute("""SELECT e.topic,e.event_id,e.order_id FROM correction_events e
           LEFT JOIN unified_event_results r ON r.topic=e.topic AND r.event_id=e.event_id
           WHERE (r.event_id IS NULL OR (r.status='waiting' AND r.checked_at<?)
@@ -980,7 +1026,7 @@ def batch():
                 status="complete" if reason in ("complete",MANUAL_REFUND_DONE) else "waiting"
             except (Hold,NeedsReview,ReviewRequired,FiscalReview,LedgerConflict) as exc:
                 reason=type(exc).__name__+":"+str(exc)
-                if reason in RETRYABLE_ORDER_CHANGES:
+                if reason in RETRYABLE_ORDER_CHANGES or reason=="Hold:correction_waiting_for_payment":
                     status="waiting"
             except (requests.RequestException,RuntimeError,sqlite3.Error,KeyError,ValueError,TypeError) as exc:
                 status,reason="waiting",type(exc).__name__
@@ -992,6 +1038,9 @@ def batch():
             if oid==EXCHANGE_RETRY_OID:
                 code=reason if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.\-]{0,90}",reason) else "detail_omitted"
                 print("EXCHANGE REPAIR",status,code,flush=True)
+            if oid==ORDER_EDIT_RETRY_OID:
+                code=reason if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.\-]{0,90}",reason) else "detail_omitted"
+                print("ORDER EDIT REPAIR",status,code,flush=True)
             print("UNIFIED",oid,status,reason[:180],flush=True)
         print("UNIFIED BATCH",len(events),flush=True)
 
@@ -1129,6 +1178,120 @@ def self_test():
             self.assertEqual(api.post.call_args.args[1]["corrective_invoice"]["paid_price"],-999)
             self.assertEqual(target["refund_paid_date"],"2026-12-09")
             api.set_correction_refund_amount.assert_not_called()
+        def test_paid_order_edit_then_exchange_with_a_separate_payment(self):
+            from historical_baselines import shop_state
+            from unified_documents import exact_invoice_lines
+
+            def bag(cents):
+                return {"shopMoney":{"amount":str(Decimal(cents)/100),"currencyCode":"PLN"}}
+            def conn(rows):
+                return {"nodes":rows,"pageInfo":{"hasNextPage":False}}
+            def sale(ident,kind,action,gross,vat,**extra):
+                taxes=[{"taxLine":{"rate":0.23},"amount":bag(vat)}] if vat else []
+                return dict(id=ident,lineType=kind,actionType=action,totalAmount=bag(gross),
+                            totalTaxAmount=bag(vat),taxes=taxes,**extra)
+            def agreement(reason,stamp,*sales):
+                return {"reason":reason,"happenedAt":stamp,"sales":conn(list(sales))}
+            def capture(ident,stamp,amount):
+                return {"id":"gid://shopify/OrderTransaction/"+str(ident),"kind":"SALE",
+                        "status":"SUCCESS","gateway":"PayU BLIK","processedAt":stamp,"amountSet":bag(amount)}
+            def snapshot(gross,vat,paid,*agreements):
+                return {"id":"gid://shopify/Order/123","updatedAt":agreements[-1]["happenedAt"],
+                        "cancelledAt":None,"displayFinancialStatus":"PAID" if gross==paid else "PARTIALLY_PAID",
+                        "currentTotalPriceSet":bag(gross),"currentTotalTaxSet":bag(vat),
+                        "netPaymentSet":bag(paid),"agreements":conn(list(agreements))}
+            harness={"id":"gid://shopify/LineItem/1","title":"Szelki"}
+            bucket={"id":"gid://shopify/LineItem/2","title":"Klamra"}
+            shipping={"id":"gid://shopify/ShippingLine/3","title":"Paczkomat"}
+            replacement={"id":"gid://shopify/LineItem/4","title":"Szelki"}
+            bought=agreement("ORDER","2026-01-03T08:01:00Z",
+                sale("1","PRODUCT","ORDER",8799,1645,lineItem=harness,quantity=1),
+                sale("2","SHIPPING","ORDER",1499,280,shippingLine=shipping))
+            edited=agreement("ORDER_EDIT","2026-01-04T08:01:00Z",
+                sale("3","PRODUCT","ORDER",1999,374,lineItem=bucket,quantity=1))
+            exchanged=agreement("RETURN","2026-01-05T08:01:00Z",
+                sale("4","PRODUCT","RETURN",-8799,-1645,lineItem=harness,quantity=1),
+                sale("5","PRODUCT","ORDER",9199,1720,lineItem=replacement,quantity=1),
+                sale("gid://shopify/Sale/6","FEE","ORDER",1299,0,confirmed_exchange_shipping_policy=True))
+            captures=[capture(1,"2026-01-03T08:00:00Z",10298),
+                      capture(2,"2026-01-04T08:02:00Z",1999),
+                      capture(3,"2026-01-05T08:02:00Z",1699)]
+            base_rows,sales=shop_state(snapshot(10298,1925,10298,bought))
+            invoice_rows,shop_rows=exact_invoice_lines(base_rows,preserve_totals=True)
+            record={"invoice_uuid":self.uid,"invoice_number":"1/TEST","invoice_rows":invoice_rows,
+                    "shopify_rows":shop_rows,"sale_ids":sales,"indexed_correction_uuids":[]}
+            original={"uuid":self.uid,"number":"1/TEST","invoice_date":"2026-01-03","client_id":42,
+                      "currency":"PLN","gross_price":10298,"net_price":8373,"tax_price":1925,
+                      "status":"paid","paid_date":"2026-01-03","paid_price":10298,"left_to_pay":0,
+                      "services":invoice_rows}
+            self.j.seed("123",record)
+            client={"email":"integration@example.test"}
+            docs={self.uid:original}
+            posted=[]
+            def get(path):
+                return docs[path.rsplit("/",1)[1].removesuffix(".json")].copy()
+            def post(path,body):
+                if path=="/corrective_invoices.json":
+                    doc=dict(body["corrective_invoice"])
+                    uid=str(uuid4())
+                    doc.update(uuid=uid,number=str(len(docs))+"/KOR/TEST",status="draft",
+                               left_to_pay=0,paid_date=None)
+                    for field in ("gross_price","net_price","tax_price"):
+                        doc[field]=sum(row[field]*(1 if row["correction"] else -1) for row in doc["services"])
+                    docs[uid]=doc
+                    posted.append(("create",doc["gross_price"]))
+                    return {"uuid":uid}
+                uid,action=path.rsplit("/",2)[-2:]
+                doc=docs[uid]
+                if action=="paid.json":
+                    doc.update(status="paid",paid_date=body["paid_date"])
+                    posted.append(("paid",doc["gross_price"]))
+                elif action=="deliver_via_email.json":
+                    self.assertTrue(payment_confirmed(doc,doc["paid_date"]))
+                    posted.append(("email",doc["gross_price"]))
+                else:
+                    self.fail(path)
+            api=Mock()
+            api.get.side_effect=get
+            api.post.side_effect=post
+            api.scan.side_effect=lambda *a,**k: list(reversed(list(docs.values())[1:]))
+            with patch(__name__+".consumer_release",return_value=True), \
+                    patch(__name__+".fresh_order"), \
+                    patch(__name__+".invoice_identity",return_value={("same",)}), \
+                    patch(__name__+".order_identity",return_value={("same",)}), \
+                    patch.object(shopify_auth,"graphql") as graphql:
+                first=snapshot(12297,2299,12297,bought,edited)
+                graphql.return_value={"order":dict(first,transactions=captures[:2])}
+                uid,doc,_=post_correction(api,self.j,"123",0,record,original,first,client)
+                self.assertEqual(amounts(doc),(1999,1625,374))
+                self.assertEqual({row["name"] for row in doc["services"]},{"Klamra"})
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",first,client,"business",
+                    pending_correction(self.j,"123")),"waiting_reconcile")
+                rev,record=self.j.state("123")
+                self.assertEqual(record["indexed_correction_uuids"],[uid])
+                self.assertEqual(record["correction_payment_transaction_ids"],[captures[1]["id"]])
+                self.assertIsNone(post_correction(api,self.j,"123",rev,record,original,first,client))
+                unpaid=snapshot(13996,2374,12297,bought,edited,exchanged)
+                with self.assertRaisesRegex(Hold,"correction_waiting_for_payment"):
+                    post_correction(api,self.j,"123",rev,record,original,unpaid,client)
+                second=snapshot(13996,2374,13996,bought,edited,exchanged)
+                graphql.return_value={"order":dict(second,transactions=captures[:2]+[
+                    dict(captures[2],id=captures[1]["id"])])}
+                with self.assertRaisesRegex(Hold,"exchange_payment_requires_verified_transaction"):
+                    post_correction(api,self.j,"123",rev,record,original,second,client)
+                graphql.return_value={"order":dict(second,transactions=captures)}
+                second_uid,doc,_=post_correction(api,self.j,"123",rev,record,original,second,client)
+                self.assertEqual(amounts(doc),(1699,1381,318))
+                self.assertEqual({row["name"] for row in doc["services"]},
+                                 {"Szelki","Ponowna wysyłka - wymiana"})
+                self.assertEqual(resume_correction(api,self.j,self.e,"123",second,client,"business",
+                    pending_correction(self.j,"123")),"waiting_reconcile")
+                rev,record=self.j.state("123")
+                self.assertEqual(record["indexed_correction_uuids"],[uid,second_uid])
+                self.assertEqual(record["correction_payment_transaction_ids"],[c["id"] for c in captures[1:]])
+                self.assertIsNone(post_correction(api,self.j,"123",rev,record,original,second,client))
+                self.assertEqual(posted,[("create",1999),("paid",1999),("email",1999),
+                                         ("create",1699),("paid",1699),("email",1699)])
         def test_pending_refund_uses_actual_unsettled_balance(self):
             def bag(amount):
                 return {"shopMoney":{"amount":amount,"currencyCode":"PLN"}}
